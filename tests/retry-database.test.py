@@ -115,4 +115,10 @@ class RetryDatabaseTests(unittest.TestCase):
         sql(f"UPDATE retry_packet_leases SET expires_at=now()-interval '1 minute' WHERE user_id='{user}';")
         self.assertEqual(value(sql(f"SELECT retry_packet_lock('{user}','{job}','{uuid.uuid4()}');")),'f')
 
+    def test_resume_requires_enabled_controls(self):
+        user,job=owner(); q=queue(user,job,status='quota_limited')
+        sql(f"UPDATE retry_controls SET enabled=false WHERE user_id='{user}';")
+        self.assertEqual(value(sql(f"SET ROLE authenticated; SELECT retry_resume('{user}');",user=user,role='authenticated')),'f')
+        self.assertEqual(value(sql(f"SELECT status FROM ai_retry_queue WHERE id='{q}';")),'quota_limited')
+
 if __name__=='__main__': unittest.main(verbosity=2)

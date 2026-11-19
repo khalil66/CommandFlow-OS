@@ -8,6 +8,7 @@ import { computeQuality, confidenceLabel } from "./packet-quality";
 import { openAIFetch } from "./openai-fetch";
 import { prepOutputSchema } from "./generation-contracts";
 import { validateSavedPacket, withPacketLease } from "./retry-database.server";
+import { recordOpenAIUsage } from "./usage-log.server";
 
 export async function generatePacketCore(
   supabase: SupabaseClient<Database>,
@@ -16,7 +17,7 @@ export async function generatePacketCore(
 ) {
   z.string().uuid().parse(userId);
   z.string().uuid().parse(jobId);
-  return withPacketLease(supabase, userId, jobId, () => buildPacket(supabase, userId, jobId));
+  return withPacketLease(userId, jobId, () => buildPacket(supabase, userId, jobId));
 }
 
 const LINKEDIN_URL = "https://www.linkedin.com/in/khalilhickson";
@@ -236,8 +237,7 @@ async function buildPacket(supabase: SupabaseClient<Database>, userId: string, j
         funding_stage: company?.funding_stage ?? null,
       });
       const tokens = prepResponse.usage;
-      const { error: usageError } = await supabase.from("openai_usage").insert({
-        user_id: userId,
+      await recordOpenAIUsage(supabase, userId, {
         job_id: job.id,
         kind: "interview_prep",
         model: "gpt-4o-mini",
@@ -247,7 +247,6 @@ async function buildPacket(supabase: SupabaseClient<Database>, userId: string, j
         estimated_cost_cents:
           (tokens.prompt_tokens ?? 0) * 0.000015 + (tokens.completion_tokens ?? 0) * 0.00006,
       });
-      if (usageError) throw new Error("Interview preparation usage could not be recorded");
       prep = prepOutputSchema.parse(prepResponse.content);
     } catch (error) {
       const { error: logError } = await supabase.from("automation_logs").insert({

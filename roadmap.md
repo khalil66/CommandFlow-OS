@@ -1,5 +1,6 @@
 # Autonomous AI retry repair
-- [ ] Complete Step 315C read-only schedule and queue integrity investigation.
+- [ ] Complete Step 315E staged authorization repair and disposable-database verification; do not deploy or modify production.
+- [x] Complete Step 315C read-only schedule and queue integrity investigation.
 - [x] Complete Step 315B independent verification and report unresolved blockers without activation.
 - [x] Extract shared resume and packet server helpers.
 - [x] Stage atomic usage reservations, queue leases, fencing, and packet validation SQL (do not apply to production).

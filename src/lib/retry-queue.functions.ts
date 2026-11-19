@@ -11,36 +11,38 @@ function nextRetryFor(attempt: number): Date {
   return new Date(Date.now() + minutes * 60_000);
 }
 
-/** Internal helper — used both by smart-apply and the public cron route. */
-export async function enqueueRetryRow(
+type EnqueueArgs = {
+  job_id: string;
+  reason: string;
+  status?: "queued" | "quota_limited";
+  kind?: string;
+  max_attempts?: number;
+};
+
+// Compatibility only while the published app predates the staged migration.
+async function legacyEnqueueRetryRow(
   supabase: SupabaseClient<Database>,
   userId: string,
-  args: {
-    job_id: string;
-    reason: string;
-    status?: "queued" | "quota_limited";
-    kind?: string;
-    max_attempts?: number;
-  },
+  args: EnqueueArgs,
 ) {
   const status = args.status ?? "queued";
   const kind = args.kind ?? "packet";
   const next = nextRetryFor(0);
-  const { data: existing } = await supabase
+  const { data: existing, error: readError } = await supabase
     .from("ai_retry_queue")
-    .select("id, status, retry_attempts, max_attempts, history")
+    .select("id, status, retry_attempts, max_attempts")
     .eq("user_id", userId)
     .eq("job_id", args.job_id)
     .eq("kind", kind)
     .maybeSingle();
+  if (readError) throw new Error(readError.message);
   if (existing) {
     if (
       ["completed", "retrying", "paused", "failed"].includes(existing.status) ||
       existing.retry_attempts >= existing.max_attempts
     )
       return existing.id;
-    // Re-arm only eligible rows; do not reset attempts
-    await supabase
+    const { error } = await supabase
       .from("ai_retry_queue")
       .update({
         status,
@@ -48,10 +50,12 @@ export async function enqueueRetryRow(
         next_retry_at: next.toISOString(),
         retry_status: "rearmed",
       })
-      .eq("id", existing.id);
+      .eq("id", existing.id)
+      .eq("user_id", userId);
+    if (error) throw new Error(error.message);
     return existing.id;
   }
-  const { data: inserted } = await supabase
+  const { data: inserted, error } = await supabase
     .from("ai_retry_queue")
     .insert({
       user_id: userId,
@@ -65,7 +69,31 @@ export async function enqueueRetryRow(
     })
     .select("id")
     .single();
-  return inserted?.id;
+  if (error || !inserted) throw new Error(error?.message ?? "Retry could not be queued");
+  return inserted.id;
+}
+
+/** Internal helper — used by authenticated Smart Apply and enqueue paths. */
+export async function enqueueRetryRow(
+  supabase: SupabaseClient<Database>,
+  userId: string,
+  args: EnqueueArgs,
+) {
+  const { retryDb } = await import("./retry-database.server");
+  const { data, error } = await retryDb(supabase).rpc("retry_enqueue", {
+    p_user: userId,
+    p_job: args.job_id,
+    p_reason: args.reason,
+    p_status: args.status ?? "queued",
+    p_kind: args.kind ?? "packet",
+    p_max_attempts: args.max_attempts ?? 5,
+  });
+  if (!error) {
+    if (!data) throw new Error("Retry could not be queued");
+    return data;
+  }
+  if (error.code !== "PGRST202") throw new Error(error.message);
+  return legacyEnqueueRetryRow(supabase, userId, args);
 }
 
 export const enqueueRetry = createServerFn({ method: "POST" })
@@ -179,15 +207,17 @@ export const retryQueueItem = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { processRetries } = await import("./retry-processor.server");
-    return processRetries(context.supabase, context.userId, data.id);
+    return processRetries(supabaseAdmin, context.userId, data.id);
   });
 
 export const retryAllQueued = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { processRetries } = await import("./retry-processor.server");
-    return processRetries(context.supabase, context.userId);
+    return processRetries(supabaseAdmin, context.userId);
   });
 
 export const removeQueueItem = createServerFn({ method: "POST" })
@@ -195,8 +225,22 @@ export const removeQueueItem = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    await supabase.from("ai_retry_queue").delete().eq("id", data.id).eq("user_id", userId);
-    return { ok: true };
+    const { retryDb } = await import("./retry-database.server");
+    const { data: removed, error } = await retryDb(supabase).rpc("retry_remove", {
+      p_user: userId,
+      p_id: data.id,
+    });
+    if (error?.code === "PGRST202") {
+      const { error: fallbackError } = await supabase
+        .from("ai_retry_queue")
+        .delete()
+        .eq("id", data.id)
+        .eq("user_id", userId);
+      if (fallbackError) throw new Error(fallbackError.message);
+      return { ok: true };
+    }
+    if (error) throw new Error(error.message);
+    return { ok: removed };
   });
 
 export const resumeRetryQueue = createServerFn({ method: "POST" })

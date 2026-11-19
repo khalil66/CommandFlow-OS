@@ -1,6 +1,6 @@
-"""Step 315B: disposable local database only; two tests reproduce known security blockers, not safety passes."""
+"""Step 315E independent checks; disposable local database and fake records only."""
 from pathlib import Path
-import importlib.util,sys,concurrent.futures,json,unittest,uuid
+import importlib.util,concurrent.futures,json,unittest,uuid
 spec=importlib.util.spec_from_file_location('retry_fixture_helpers',str(Path(__file__).with_name('retry-database.test.py')))
 h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
 class IndependentVerification(unittest.TestCase):
@@ -37,16 +37,14 @@ class IndependentVerification(unittest.TestCase):
  def test_authenticated_cannot_update_controls(self):
   user,job=h.owner()
   self.assertNotEqual(h.sql(f"SET ROLE authenticated; UPDATE retry_controls SET enabled=true WHERE user_id='{user}';",user=user,role='authenticated',success=False).returncode,0)
- def test_owner_can_forge_failed_usage_into_success_evidence(self):
+ def test_authenticated_cannot_certify_provider_success(self):
   user,job=h.owner();r=h.value(h.sql(f"SELECT retry_reserve_usage('{user}','{job}');"))
-  self.assertEqual(h.value(h.sql(f"SET ROLE authenticated; SELECT retry_finish_usage('{user}','{r}','{{\"success\":true,\"model\":\"fake\"}}');",user=user,role='authenticated')),'t')
-  self.assertEqual(h.value(h.sql(f"SELECT count(*) FROM openai_usage WHERE user_id='{user}' AND success;")),'2')
-  print('SECURITY BLOCKER reproduced: authenticated caller can certify provider success without artifacts.')
- def test_current_owner_usage_delete_policy_can_erase_limit_evidence(self):
-  user,job=h.owner();h.sql('ALTER TABLE openai_usage ENABLE ROW LEVEL SECURITY; GRANT SELECT,INSERT,UPDATE,DELETE ON openai_usage TO authenticated; DROP POLICY IF EXISTS independent_owner_usage ON openai_usage; CREATE POLICY independent_owner_usage ON openai_usage FOR ALL TO authenticated USING(auth.uid()=user_id) WITH CHECK(auth.uid()=user_id);')
-  h.sql(f"INSERT INTO openai_usage(user_id,kind,success) SELECT '{user}','resume',true FROM generate_series(1,25);")
+  self.assertNotEqual(h.sql(f"SET ROLE authenticated; SELECT retry_finish_usage('{user}','{r}','{{\"success\":true,\"model\":\"fake\"}}');",user=user,role='authenticated',success=False).returncode,0)
+  self.assertEqual(h.value(h.sql(f"SELECT count(*) FROM openai_usage WHERE user_id='{user}';")),'0')
+ def test_current_owner_cannot_erase_limit_evidence(self):
+  user,job=h.owner();h.sql(f"INSERT INTO openai_usage(user_id,kind,success) SELECT '{user}','resume',true FROM generate_series(1,25);")
   self.assertNotEqual(h.sql(f"SELECT retry_reserve_usage('{user}','{job}');",success=False).returncode,0)
-  h.sql(f"SET ROLE authenticated; DELETE FROM openai_usage WHERE user_id='{user}';",user=user,role='authenticated')
-  self.assertEqual(h.sql(f"SELECT retry_reserve_usage('{user}','{job}');").returncode,0)
-  print('SECURITY BLOCKER reproduced: current owner DELETE privileges allow erasing 25/day usage evidence.')
+  self.assertNotEqual(h.sql(f"SET ROLE authenticated; DELETE FROM openai_usage WHERE user_id='{user}';",user=user,role='authenticated',success=False).returncode,0)
+  self.assertEqual(h.value(h.sql(f"SELECT count(*) FROM openai_usage WHERE user_id='{user}';")),'25')
+  self.assertNotEqual(h.sql(f"SELECT retry_reserve_usage('{user}','{job}');",success=False).returncode,0)
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -157,13 +157,14 @@ Return JSON with keys:
     // Cache JSON in notes (text column) — best effort
     await supabase.from("companies").update({ notes: JSON.stringify(intelligence) }).eq("id", data.company_id);
 
-    // Log usage
+    // Log usage through the trusted server-only path.
     const usage = json.usage ?? {};
-    await supabase.from("openai_usage").insert({
-      user_id: userId, kind: "company_enrichment", model: "gpt-4o-mini", success: true,
+    const { recordOpenAIUsage } = await import("./usage-log.server");
+    await recordOpenAIUsage(supabase, userId, {
+      kind: "company_enrichment", model: "gpt-4o-mini", success: true,
       prompt_tokens: usage.prompt_tokens ?? 0, completion_tokens: usage.completion_tokens ?? 0,
       estimated_cost_cents: ((usage.prompt_tokens ?? 0) * 0.000015) + ((usage.completion_tokens ?? 0) * 0.000060),
-    } as any);
+    });
 
     return { company, intelligence };
   });

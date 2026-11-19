@@ -344,11 +344,12 @@ export const generateWeeklyRecommendations = createServerFn({ method: "POST" })
           const j = await r.json();
           narrative = j.choices?.[0]?.message?.content?.trim() ?? null;
           const u = j.usage ?? {};
-          await supabase.from("openai_usage").insert({
-            user_id: userId, kind: "weekly_outcome_recs", model: "gpt-4o-mini", success: true,
+          const { recordOpenAIUsage } = await import("./usage-log.server");
+          await recordOpenAIUsage(supabase, userId, {
+            kind: "weekly_outcome_recs", model: "gpt-4o-mini", success: true,
             prompt_tokens: u.prompt_tokens ?? 0, completion_tokens: u.completion_tokens ?? 0,
             estimated_cost_cents: ((u.prompt_tokens ?? 0) * 0.000015) + ((u.completion_tokens ?? 0) * 0.000060),
-          } as any);
+          });
         }
       } catch { /* non-fatal */ }
     }

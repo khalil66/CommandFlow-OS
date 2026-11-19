@@ -7,11 +7,24 @@ type RpcDefinition<A, R> = { Args: A; Returns: R };
 type RetryDatabase = Omit<Database, "public"> & {
   public: Omit<Database["public"], "Functions"> & {
     Functions: Database["public"]["Functions"] & {
+      retry_record_usage: RpcDefinition<{ p_user: string; p_rows: Json }, number>;
       retry_reserve_usage: RpcDefinition<{ p_user: string; p_job: string | null }, string>;
       retry_finish_usage: RpcDefinition<
         { p_user: string; p_reservation: string; p_result: Json },
         boolean
       >;
+      retry_enqueue: RpcDefinition<
+        {
+          p_user: string;
+          p_job: string;
+          p_reason: string;
+          p_status: string;
+          p_kind: string;
+          p_max_attempts: number;
+        },
+        string
+      >;
+      retry_remove: RpcDefinition<{ p_user: string; p_id: string }, boolean>;
       retry_packet_lock: RpcDefinition<{ p_user: string; p_job: string; p_token: string }, boolean>;
       retry_packet_unlock: RpcDefinition<
         { p_user: string; p_job: string; p_token: string },
@@ -49,13 +62,9 @@ export async function reserveUsage(
   return data;
 }
 
-export async function finishUsage(
-  client: SupabaseClient<Database>,
-  userId: string,
-  reservationId: string,
-  result: Json,
-) {
-  const { data, error } = await retryDb(client).rpc("retry_finish_usage", {
+export async function finishUsage(userId: string, reservationId: string, result: Json) {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const { data, error } = await retryDb(supabaseAdmin).rpc("retry_finish_usage", {
     p_user: userId,
     p_reservation: reservationId,
     p_result: result,
@@ -64,14 +73,14 @@ export async function finishUsage(
 }
 
 export async function withPacketLease<T>(
-  client: SupabaseClient<Database>,
   userId: string,
   jobId: string,
   generate: () => Promise<T>,
 ) {
   if (process.env["RETRY_REPAIR_ENABLED"] !== "true") return generate();
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   const token = crypto.randomUUID();
-  const { data, error } = await retryDb(client).rpc("retry_packet_lock", {
+  const { data, error } = await retryDb(supabaseAdmin).rpc("retry_packet_lock", {
     p_user: userId,
     p_job: jobId,
     p_token: token,
@@ -80,7 +89,7 @@ export async function withPacketLease<T>(
   try {
     return await generate();
   } finally {
-    const { error: unlockError } = await retryDb(client).rpc("retry_packet_unlock", {
+    const { error: unlockError } = await retryDb(supabaseAdmin).rpc("retry_packet_unlock", {
       p_user: userId,
       p_job: jobId,
       p_token: token,

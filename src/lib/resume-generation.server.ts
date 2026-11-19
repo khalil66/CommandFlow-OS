@@ -4,6 +4,7 @@ import { z } from "zod";
 import { projectsForRole, PORTFOLIO_URL } from "./portfolio";
 import { openAIFetch } from "./openai-fetch";
 import { reserveUsage, finishUsage } from "./retry-database.server";
+import { recordOpenAIUsage } from "./usage-log.server";
 import { resumeArgsSchema, resumeOutputSchema } from "./generation-contracts";
 const LINKEDIN_URL = "https://www.linkedin.com/in/khalilhickson";
 
@@ -226,7 +227,7 @@ Return JSON with:
       cover_id = c.id;
     }
 
-    await finishUsage(supabase, userId, reservationId, {
+    await finishUsage(userId, reservationId, {
       success: true,
       model,
       prompt_tokens: promptTokens,
@@ -238,7 +239,7 @@ Return JSON with:
     });
     return { ...out, resume_id, cover_id };
   } catch (error) {
-    await finishUsage(supabase, userId, reservationId, {
+    await finishUsage(userId, reservationId, {
       success: false,
       model,
       prompt_tokens: promptTokens,
@@ -326,8 +327,7 @@ Return JSON with:
       { label: `resume:${data.company.slice(0, 24)}` },
     );
   } catch (e) {
-    await supabase.from("openai_usage").insert({
-      user_id: userId,
+    await recordOpenAIUsage(supabase, userId, {
       kind: "resume",
       model,
       success: false,
@@ -391,9 +391,8 @@ Return JSON with:
   }
 
   // Log success — one row per kind so analytics can split them
-  await supabase.from("openai_usage").insert([
+  await recordOpenAIUsage(supabase, userId, [
     {
-      user_id: userId,
       kind: "resume",
       model,
       success: true,
@@ -405,7 +404,6 @@ Return JSON with:
       estimated_cost_cents: costCents / 2,
     },
     {
-      user_id: userId,
       kind: "cover_letter",
       model,
       success: true,

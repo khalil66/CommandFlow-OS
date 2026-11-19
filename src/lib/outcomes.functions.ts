@@ -113,6 +113,7 @@ export const generateFollowUps = createServerFn({ method: "POST" })
     const proof = proofByCat[ref.role_category ?? ""] ?? "92% SLA compliance across enterprise support queues";
     const ctx = { title, company, daysAgo, proof, name: settings?.full_name || "Khalil Hickson" };
 
+    const { recordOpenAIUsage } = await import("./usage-log.server");
     const out: { kind: FollowUpKind; body: string }[] = [];
     for (const kind of data.kinds) {
       const { system, user } = FOLLOWUP_PROMPTS[kind](ctx);
@@ -127,21 +128,21 @@ export const generateFollowUps = createServerFn({ method: "POST" })
       });
       if (!resp.ok) {
         const txt = await resp.text();
-        await supabase.from("openai_usage").insert({
-          user_id: userId, kind: `followup_${kind}`, model: "gpt-4o-mini",
+        await recordOpenAIUsage(supabase, userId, {
+          kind: `followup_${kind}`, model: "gpt-4o-mini",
           success: false, error: `OpenAI ${resp.status}: ${txt.slice(0, 200)}`, job_id: app.job_id ?? null,
-        } as any);
+        });
         continue;
       }
       const j = await resp.json();
       const body = j.choices?.[0]?.message?.content?.trim() ?? "";
       const usage = j.usage ?? {};
       const costCents = ((usage.prompt_tokens ?? 0) * 0.000015) + ((usage.completion_tokens ?? 0) * 0.000060);
-      await supabase.from("openai_usage").insert({
-        user_id: userId, kind: `followup_${kind}`, model: "gpt-4o-mini", success: true,
+      await recordOpenAIUsage(supabase, userId, {
+        kind: `followup_${kind}`, model: "gpt-4o-mini", success: true,
         prompt_tokens: usage.prompt_tokens ?? 0, completion_tokens: usage.completion_tokens ?? 0,
         estimated_cost_cents: costCents, job_id: app.job_id ?? null,
-      } as any);
+      });
       const { data: msg } = await supabase.from("follow_up_messages").insert({
         user_id: userId, application_id: data.application_id, job_id: app.job_id ?? null,
         kind, body,
