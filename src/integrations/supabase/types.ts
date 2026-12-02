@@ -22,6 +22,7 @@ export type Database = {
           target_user_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           enabled?: boolean
           id?: boolean
@@ -41,7 +42,7 @@ export type Database = {
       ai_retry_queue: {
         Row: {
           created_at: string
-          history: Json
+          history: NonNullable<Json>
           id: string
           job_id: string
           kind: string
@@ -56,9 +57,10 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
-          history?: Json
+          history?: NonNullable<Json>
           id?: string
           job_id: string
           kind?: string
@@ -75,7 +77,7 @@ export type Database = {
         }
         Update: {
           created_at?: string
-          history?: Json
+          history?: NonNullable<Json>
           id?: string
           job_id?: string
           kind?: string
@@ -135,6 +137,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           application_url?: string | null
           approved_at?: string | null
@@ -256,6 +259,7 @@ export type Database = {
           supported: boolean | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           has_captcha?: boolean | null
@@ -301,6 +305,7 @@ export type Database = {
           status: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           action: Database["public"]["Enums"]["automation_action"]
           application_id?: string | null
@@ -345,20 +350,21 @@ export type Database = {
           ats: string | null
           company_name: string | null
           created_at: string
-          gates: Json
+          gates: NonNullable<Json>
           id: string
           job_id: string | null
           job_title: string | null
           reason: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           action: string
           application_id?: string | null
           ats?: string | null
           company_name?: string | null
           created_at?: string
-          gates?: Json
+          gates?: NonNullable<Json>
           id?: string
           job_id?: string | null
           job_title?: string | null
@@ -371,7 +377,7 @@ export type Database = {
           ats?: string | null
           company_name?: string | null
           created_at?: string
-          gates?: Json
+          gates?: NonNullable<Json>
           id?: string
           job_id?: string | null
           job_title?: string | null
@@ -409,6 +415,7 @@ export type Database = {
             | Database["public"]["Enums"]["verification_status"]
             | null
         }
+        ComputedFields: never
         Insert: {
           careers_url?: string | null
           category?: Database["public"]["Enums"]["company_category"] | null
@@ -477,6 +484,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           body: string
           created_at?: string
@@ -523,6 +531,7 @@ export type Database = {
           summary: Json | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           applications_approved?: number | null
           applications_prepared?: number | null
@@ -572,6 +581,7 @@ export type Database = {
           section: string | null
           session_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           device?: string | null
@@ -608,6 +618,7 @@ export type Database = {
           kind: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           application_id: string
           body: string
@@ -641,6 +652,7 @@ export type Database = {
           status: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           application_id: string
           completed_at?: string | null
@@ -685,6 +697,7 @@ export type Database = {
           success: boolean | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           ats?: string | null
           created_at?: string
@@ -753,6 +766,7 @@ export type Database = {
           why_fit: string | null
           why_role: string | null
         }
+        ComputedFields: never
         Insert: {
           company_id?: string | null
           company_name: string
@@ -820,7 +834,7 @@ export type Database = {
       interview_prep: {
         Row: {
           application_id: string
-          brief: Json
+          brief: NonNullable<Json>
           created_at: string
           generated_at: string
           id: string
@@ -829,13 +843,14 @@ export type Database = {
           questions_to_ask: string[]
           recruiter_questions: string[]
           salary_talking_points: string | null
-          star_answers: Json
+          star_answers: NonNullable<Json>
           technical_questions: string[]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           application_id: string
-          brief?: Json
+          brief?: NonNullable<Json>
           created_at?: string
           generated_at?: string
           id?: string
@@ -844,13 +859,13 @@ export type Database = {
           questions_to_ask?: string[]
           recruiter_questions?: string[]
           salary_talking_points?: string | null
-          star_answers?: Json
+          star_answers?: NonNullable<Json>
           technical_questions?: string[]
           user_id: string
         }
         Update: {
           application_id?: string
-          brief?: Json
+          brief?: NonNullable<Json>
           created_at?: string
           generated_at?: string
           id?: string
@@ -859,7 +874,7 @@ export type Database = {
           questions_to_ask?: string[]
           recruiter_questions?: string[]
           salary_talking_points?: string | null
-          star_answers?: Json
+          star_answers?: NonNullable<Json>
           technical_questions?: string[]
           user_id?: string
         }
@@ -904,6 +919,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           ats?: string | null
           blockers?: string[] | null
@@ -1012,6 +1028,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           ats?: string | null
           careers_url: string
@@ -1068,6 +1085,7 @@ export type Database = {
           score: number | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           company_id?: string | null
           created_at?: string
@@ -1113,6 +1131,7 @@ export type Database = {
           to_number: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           body: string
           channel?: string
@@ -1156,6 +1175,7 @@ export type Database = {
           success: boolean
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           completion_tokens?: number | null
           cover_letter_id?: string | null
@@ -1208,6 +1228,7 @@ export type Database = {
           updated_at: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           avg_response_hours?: number
           company_id?: string | null
@@ -1262,6 +1283,7 @@ export type Database = {
           user_id: string
           variant_key: string
         }
+        ComputedFields: never
         Insert: {
           bullets?: string[] | null
           created_at?: string
@@ -1327,7 +1349,7 @@ export type Database = {
           manual_review_only: boolean | null
           onboarded_at: string | null
           packet_daily_cap: number
-          per_ats_caps: Json
+          per_ats_caps: NonNullable<Json>
           per_ats_daily_cap: number
           phone_number: string | null
           relaxed_mode: boolean
@@ -1357,6 +1379,7 @@ export type Database = {
           user_id: string
           website: string | null
         }
+        ComputedFields: never
         Insert: {
           active_weekdays?: number[]
           application_mode?: string
@@ -1377,7 +1400,7 @@ export type Database = {
           manual_review_only?: boolean | null
           onboarded_at?: string | null
           packet_daily_cap?: number
-          per_ats_caps?: Json
+          per_ats_caps?: NonNullable<Json>
           per_ats_daily_cap?: number
           phone_number?: string | null
           relaxed_mode?: boolean
@@ -1427,7 +1450,7 @@ export type Database = {
           manual_review_only?: boolean | null
           onboarded_at?: string | null
           packet_daily_cap?: number
-          per_ats_caps?: Json
+          per_ats_caps?: NonNullable<Json>
           per_ats_daily_cap?: number
           phone_number?: string | null
           relaxed_mode?: boolean
@@ -1478,6 +1501,7 @@ export type Database = {
           score: number | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           ats_domain_match?: boolean | null
           business_footprint_score?: number | null
@@ -1520,16 +1544,17 @@ export type Database = {
         Row: {
           created_at: string
           id: string
-          payload: Json
+          payload: NonNullable<Json>
           recommendations: string[]
           user_id: string
           week_end: string
           week_start: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
-          payload?: Json
+          payload?: NonNullable<Json>
           recommendations?: string[]
           user_id: string
           week_end: string
@@ -1538,7 +1563,7 @@ export type Database = {
         Update: {
           created_at?: string
           id?: string
-          payload?: Json
+          payload?: NonNullable<Json>
           recommendations?: string[]
           user_id?: string
           week_end?: string
