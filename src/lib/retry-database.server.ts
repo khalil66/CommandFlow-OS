@@ -58,6 +58,8 @@ export async function reserveUsage(
     p_user: userId,
     p_job: jobId ?? null,
   });
+  // Only the pre-migration, flag-off window may use the legacy generation path.
+  if (error?.code === "PGRST202" && process.env["RETRY_REPAIR_ENABLED"] !== "true") return null;
   if (error || !data) throw new Error(error?.message ?? "Usage enforcement unavailable");
   return data;
 }

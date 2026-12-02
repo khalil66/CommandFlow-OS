@@ -1,3 +1,87 @@
+# Step 315E — Staged authorization repair: final local verification
+
+Verified **2026-12-02T04:42:36Z**. **GO for staged local review; NO-GO for every production action or retry activation.** This section supersedes security/readiness claims in the historical Step 315B–315D sections below. The resumed work completes the previously unrun 315E tests and documentation; it does not execute a cutover.
+
+## Exact migration changes
+
+Canonical SQL: `review-migration.sql`; complete pre-315E-to-current patch: `step-315e-migration.diff`; SHA-256 **`d9080f0534d16bd2fcf36842b2ddee091171218d392f6c91907de5cca2ebf99c`**.
+
+1. Remove existing policies on `public.openai_usage` and `public.ai_retry_queue`; revoke **table AND column-level** privileges from PUBLIC, anon and authenticated; grant authenticated SELECT only and service_role ALL; enable RLS; recreate only owner SELECT policies. Historical owner writes and synthetic legacy column grants are both blocked.
+2. Retain the three staged tables (`retry_controls`, `retry_usage_reservations`, `retry_packet_leases`), five additive queue columns, owner-read RLS, explicit grants and default-disabled controls. No controls, queue or usage rows are seeded or backfilled by the candidate.
+3. All **12** `retry_*` SECURITY DEFINER functions set `search_path = public, pg_temp`, revoke PUBLIC/anon EXECUTE, and validate ownership through `retry_assert_user` or a trusted service-role guard. The helper is service-role-only; nested calls work under the definer owner. Only `retry_reserve_usage`, `retry_enqueue`, `retry_remove`, and `retry_resume` are executable by authenticated users; all 12 are executable by service_role.
+4. Add `retry_record_usage(uuid,jsonb)`: service-role-only append, batches of 1–2 rows, permitted usage kinds, bounded/nonnegative values and owner checks for referenced jobs, resumes and covers. User IDs/timestamps/record IDs are set by SQL rather than accepted as arbitrary row fields. No browser-accessible usage certification endpoint exists.
+5. Restrict `retry_finish_usage`, packet lock/unlock, claim, finish and lease recovery to service_role. Authenticated users cannot certify provider results, change leases, or call claim/finish directly. `retry_finish_usage` locks the reservation and logs each result once; failed/unknown reservations conservatively retain quota. Usage append and finalization take the same owner/current-UTC-day advisory lock as new reservations, preventing interleaving evidence transitions from opening extra slots.
+6. Add owner-scoped `retry_enqueue`: validates job owner, kind/status/reason/max bounds, schedules 15 minutes ahead, never resets attempts/history/leases, refuses rearming completed/retrying/paused/failed/removed/exhausted/leased entries. `retry_remove` **tombstones** a non-active, unleased row instead of deleting it; preserves attempts and prior history, appends a removal event, prevents delete/recreate quota-history bypass. Removed rows cannot be re-enqueued or claimed. `retry_resume` requires enabled controls and no outstanding packet lease and does not reset attempts or change leased entries.
+7. Preserve daily advisory transaction locking (per owner/UTC date), 25 resumes and 25 covers/day including prior successful evidence and pending/failed reservations; retain `FOR UPDATE SKIP LOCKED`, due/max/paused gating, batch <=3, 900-second token fencing and unknown-outcome pause behavior.
+
+## Application compatibility and file-by-file scope
+
+| File | Step 315E change |
+|---|---|
+| `docs/retry-repair/review-migration.sql` | Complete staged authorization repair above; never placed in an automatically applied directory. |
+| `src/lib/usage-log.server.ts` | Server-only validated usage append; lazy privileged import; only missing-RPC PGRST202 permits pre-migration logging fallback using the caller client, never permission errors. |
+| `src/lib/resume-generation.server.ts` | Legitimate saved resume/cover generation uses trusted logging/certification; after schema availability, **atomic reservations apply even with retry flags off**; flags off + absent RPC alone retain pre-migration legacy generation. No automatic retry is activated. |
+| `src/lib/retry-database.server.ts` | Review RPC typings; service-only finish/packet lock/unlock; missing-schema compatibility only while execution is disabled; permission/limit failures fail closed. |
+| `src/lib/retry-queue.functions.ts` | Auth middleware and owner context retained; narrow enqueue/remove/resume RPCs; trusted processor only after authentication; remove additionally blocked while flags off; removed rows omitted from monitoring; legacy direct enqueue fallback only on absent RPC. |
+| `src/lib/packet-generation.server.ts` | Interview-prep usage appended through trusted logger; existing validation/manual-review flow retained. |
+| `src/lib/intelligence.functions.ts` | Company-enrichment logging uses trusted server helper. |
+| `src/lib/outcome-learning.functions.ts` | Weekly recommendation logging uses trusted server helper. |
+| `src/lib/outcomes.functions.ts` | Follow-up success/failure logging uses trusted server helper. |
+| `tests/retry-fixture.sql` | Local fake owner policies/table+column grants, artifacts, 25 fixed pre-migration rows and full original-row snapshots. |
+| `tests/retry-security.test.py` | Ten authorization/integrity checks, including anonymous/missing identity, both write privilege layers, trusted operations, tombstone recreation attack and full-row preservation. |
+| `tests/retry-database.test.py` | Thirteen local cap/claim/lease/finish/resume tests, including default-disabled control protection and concurrent finalization. |
+| `tests/retry-independent.test.py` | Seven independent checks; prior exploit reproductions now assert denial; 100 mixed requests and 24 concurrent claim workers. |
+| `tests/usage-log.test.ts` | Four fake logging/compatibility/fail-closed/runtime-forgery tests. |
+| `tests/resume-generation.test.ts` | Seven actual-helper fake-provider tests for saved output, flags-off atomic enforcement, absent-schema compatibility, limit/permission/auth ownership failures and failed provider certification. |
+| `vitest.retry.config.ts` | Standalone test configuration, max two workers; avoids loading application build/deploy plugins. |
+| `AGENTS.md` | Records atomic enforcement and tombstone architecture rules. |
+| `roadmap.md` | Marks staged authorization verification complete; production/audit/build gates remain open. |
+| `review-report.md`, `cutover-checklist.md`, `rollback-plan.md`, `verification-results.txt`, `step-315e-migration.diff` | Current evidence, exact SQL, corrected release prerequisites and safe rollback. |
+
+No repair-specific edits to package.json, managed auth/types files, active wrangler config, deployment settings, production schedules or production database. Managed package/config updates since the original security audit are not certified by that historical audit.
+
+## Actual test results
+
+**54 targeted tests PASS:** 10 security + 13 database + 7 independent PostgreSQL + 24 Vitest (6 policy, 7 processor, 4 logging, 7 generation). Each suite exited **0**. PostgreSQL **17.12**, Unix socket `/tmp/retry-pg`, port **55439**, no TCP listener, fake rows only. Candidate SQL applied transactionally to a fresh disposable cluster; application process flags were changed only inside fake tests and restored/isolated by the runner. No real AI/provider request or application submission.
+
+- Forged/edited/deleted usage: denied; 25 successful records remain and still prevent another reservation.
+- Queue inserts, resets, history rewrites, lease edits and deletes: denied. Authorized removal retains the original row/attempts and prevents recreation. Owner SELECT remains; foreign-owner SELECT returns 0.
+- Foreign-user RPCs, anonymous calls, authenticated calls without identity and authenticated attempts to execute trusted result/lease/processor RPCs: denied.
+- Daily contention: **100 requests / 32 threads**, alternating authenticated and service-role database callers: **exactly 25 accepted**. Prior 25 resume OR cover successes independently block further reservations. A further 125-request contention test concurrently finalizes 25 reservations and requests 100 more: zero extra accepted slots, exactly 25 reservations and 50 successful usage rows. Finish idempotency retains exactly two usage rows.
+- Queue contention: **24 workers / 36 due rows**, all 36 claimed exactly once, attempts increased once; SKIP LOCKED selects the other row in <1 second while another row is locked for 2 seconds. Wrong/expired tokens and incomplete packet artifacts do not complete a row.
+- Real generation helper against fakes: saves resume and cover, certifies once via trusted RPC, no direct usage table writes when the schema exists, even with retries disabled; limits/permissions/missing ownership cause **zero provider calls**. Provider failure records unsuccessful usage rather than completion. This is not a real-provider or production HTTP end-to-end test.
+- Preservation after all local suites: **25 fixed preexisting rows, attempts sum 0, all original fields identical**, including every history entry and timestamp. Original and post-migration legacy-field hashes both **`f705a0a1b51c48dea4989117c5a94555`**; five new columns have NULL/0 defaults. Full JSON equality is asserted, not just a hash.
+- Focused ESLint: **exit 0, 0 errors, 0 warnings** on changed authorization helpers, generation/queue files and TS tests/config. An initial 20 formatting findings were corrected. Broad `eslint .` was terminated by the command timeout (129 seconds); no completed ESLint exit code/count exists for that run. Historical 5,439 errors/45 warnings and 80 unique dependency advisories belong to Step 315B, **not a fresh current result**.
+- Automatic preview: latest observed **2026-12-02T04:35:08Z build OK**. Separate production build: **NOT RUN, exit code N/A** because workspace rules prohibit manual app builds/typechecks. No published Worker artifact, credential-free bundle proof or scheduled-event deployment verification is available.
+
+Exact commands/output are preserved in `verification-results.txt`. The optional 12-function down-SQL also parsed/executed successfully inside a disposable transaction ending in ROLLBACK (exit 0); schema and all 25 original-field snapshots remained intact. This is not a production rollback certification. First local run exposed a test fixture error (enqueue is intentionally due in 15 minutes); the test now explicitly makes only its fake row due. Final fresh-cluster runs include column grant attacks and all pass.
+
+## Production preservation and remaining blockers
+
+**No production SQL/read/write tool, schedule action, deploy/publish, provider call, retry execution or record reset was performed in this resumed step.** All tests use disposable data, not any of the actual 25 queue records. This establishes that this work did not change those records; it does **not** freshly certify they are unchanged globally. Last investigation found the independent legacy job 1 active and mutating history. No production snapshot was collected now, so production immutability and current row count remain unverified.
+
+| Severity / gate | Current status |
+|---|---|
+| S1 High: user-writable usage evidence | **Closed in locally tested candidate; still unresolved in production until separately approved application.** |
+| S2 High: user-writable retry attempts/history/leases | **Closed in locally tested candidate, including remove/recreate; still unresolved in production.** |
+| S3 High: legacy shared-token mutating heartbeat | Source retirement exists, but production pause/410 release/clean observation remain separately authorized prerequisites. No global scheduler inactivity claim. |
+| Medium: unbounded history/unknown provider outcomes | Legacy history growth is not stopped; abandoned work remains paused for inspection, not replayed. No history truncation or reservation resets. |
+| Release gate: production build/bundle | Independent build artifact with exit 0 and isolated Worker verification still required; automatic preview success is insufficient. |
+| Compatibility gate | SQL dependency/grant inventory against a fresh production snapshot, full authorized isolated app smoke and rollback artifact supporting the hardened RPCs still needed. Local fixture intentionally simplifies auth/artifact schema. |
+| Audit gate | Steps 314AV–314AW documents absent; prior dependency advisories/full-project lint debt remain; broad current lint timed out. No unrelated package repairs authorized. |
+| Replacement activation gate | Flags remain off, active wrangler has no crons, controls default disabled; separate approval and isolated scheduled-event dry run required. |
+
+## GO / NO-GO and rollback
+
+- **GO:** commit staged repair and evidence for review; repeat local fake-data tests.
+- **NO-GO:** production pause, publish, migration, unschedule, restoring any rows or scheduler activation. Each requires explicit approval and the prerequisites in `cutover-checklist.md`.
+- Updated sequence: approved isolated build evidence -> private backup -> approved pause job 1 -> drain in-flight heartbeat and prove 60 minutes no writes -> approved 410/hardened-app release with flags off -> approved exact migration -> refresh types and isolated/live read-only smoke -> 24-hour integrity observation -> approved permanent unschedule. Replacement scheduler remains a separate, disabled release.
+- Rollback keeps job 1 paused/absent, retains hardened privileges and RPCs, uses only a 410-compatible application artifact. Do not restore a legacy app that needs user writes. Optional schema withdrawal drops all 12 staged RPCs but **never restores client write grants or owner-write policies**; it is a destructive, separately approved procedure, not a compatibility rollback. See `rollback-plan.md`.
+
+---
+
+## Historical Step 315B–315D evidence (superseded where noted above)
+
 # Step 315B — Independent Final Verification
 
 Verification date: 2026-11-11 UTC. Immutable comparison: pre-Step-315 `9140dbd` → staged Step-315 `15e46174f6cd70f3998aa2224ccb453e9022c080`. Do not use moving HEAD as the baseline; the workspace creates commits during verification.
@@ -188,13 +272,48 @@ Source also mixes scheduled `env` flags with `process.env` in the processor/leas
 
 New candidate tables each follow CREATE TABLE → explicit authenticated/service_role GRANT → ENABLE RLS → owner SELECT policy. New SECURITY DEFINER RPCs set fixed search_path and revoke PUBLIC EXECUTE; authorization checks are present. These positive properties do not negate blockers 1–3. Public /demo and /case-study auth whitelist is unchanged. No application submission code was added or executed.
 
-## Complete review-only migration (unapplied, not approved as safe for activation)
-Location: `docs/retry-repair/review-migration.sql`; 204 lines; SHA-256 `a907a53bd79ec42fc25bc338b7a622a20dd73b2941f8afb960e86d71b10d862d`. It is outside automatically applied migration/deployment paths. Creates retry_controls, retry_usage_reservations and retry_packet_leases; adds five queue columns and nine RPCs. Adds no controls seed rows or retry records; never updates existing attempts. Default execution is disabled/no owner controls.
+## Complete current review-only migration — Step 315E (UNAPPLIED)
 
-The candidate is reproduced **verbatim** below, including identified weaknesses; changing it would exceed verification-only scope. Do not apply before follow-up security repair and explicit approval.
+The original Step 315B SQL is superseded. Current canonical `docs/retry-repair/review-migration.sql`: **371 lines**, SHA-256 `d9080f0534d16bd2fcf36842b2ddee091171218d392f6c91907de5cca2ebf99c`. Complete pre-315E-to-current change is in `step-315e-migration.diff`; no production application is authorized.
 
 ```sql
 -- REVIEW ONLY. Do not apply to the shared production backend before approval.
+-- Step 315E: preserves existing rows; no INSERT/UPDATE/DELETE touches existing queue or usage data.
+
+-- Close direct client write paths. Owner SELECT access remains through RLS.
+DO $$
+DECLARE p RECORD; t RECORD;
+BEGIN
+  FOR p IN
+    SELECT schemaname, tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public' AND tablename IN ('openai_usage', 'ai_retry_queue')
+  LOOP
+    EXECUTE format('DROP POLICY %I ON %I.%I', p.policyname, p.schemaname, p.tablename);
+  END LOOP;
+  -- Table REVOKE alone does not revoke pre-existing column-level grants.
+  FOR t IN
+    SELECT table_name,string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) AS columns
+    FROM information_schema.columns
+    WHERE table_schema='public' AND table_name IN ('openai_usage','ai_retry_queue')
+    GROUP BY table_name
+  LOOP
+    EXECUTE format('REVOKE ALL (%s) ON TABLE public.%I FROM PUBLIC, anon, authenticated',t.columns,t.table_name);
+  END LOOP;
+END $$;
+REVOKE ALL ON TABLE public.openai_usage FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE public.ai_retry_queue FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON TABLE public.openai_usage TO authenticated;
+GRANT SELECT ON TABLE public.ai_retry_queue TO authenticated;
+GRANT ALL ON TABLE public.openai_usage TO service_role;
+GRANT ALL ON TABLE public.ai_retry_queue TO service_role;
+ALTER TABLE public.openai_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_retry_queue ENABLE ROW LEVEL SECURITY;
+CREATE POLICY openai_usage_owner_read ON public.openai_usage
+  FOR SELECT TO authenticated USING (auth.uid() = user_id);
+CREATE POLICY ai_retry_queue_owner_read ON public.ai_retry_queue
+  FOR SELECT TO authenticated USING (auth.uid() = user_id);
+
 CREATE TABLE public.retry_controls (
   user_id uuid PRIMARY KEY,
   enabled boolean NOT NULL DEFAULT false,
@@ -242,16 +361,73 @@ ALTER TABLE public.ai_retry_queue ADD COLUMN duration_ms bigint;
 ALTER TABLE public.ai_retry_queue ADD COLUMN estimated_cost_cents numeric NOT NULL DEFAULT 0;
 
 -- Shared authorization inside every SECURITY DEFINER RPC, including service-role calls.
-CREATE FUNCTION public.retry_assert_user(p_user uuid) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+CREATE FUNCTION public.retry_assert_user(p_user uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
   IF p_user IS NULL OR (auth.role() <> 'service_role' AND auth.uid() IS DISTINCT FROM p_user) THEN
     RAISE EXCEPTION 'Unauthorized retry owner' USING ERRCODE = '42501';
   END IF;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_assert_user(uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.retry_assert_user(uuid) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.retry_assert_user(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_assert_user(uuid) TO service_role;
 
-CREATE FUNCTION public.retry_reserve_usage(p_user uuid, p_job uuid DEFAULT NULL) RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+-- Trusted server-only usage append. Callers cannot supply IDs, timestamps or user_id.
+CREATE FUNCTION public.retry_record_usage(p_user uuid, p_rows jsonb) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE v_count integer;
+BEGIN
+  IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
+  PERFORM public.retry_assert_user(p_user);
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
+  IF jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) NOT BETWEEN 1 AND 2 THEN
+    RAISE EXCEPTION 'Usage batch must contain one or two rows';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_to_recordset(p_rows) AS r(
+      kind text, success boolean, model text, error text, prompt_tokens integer,
+      completion_tokens integer, estimated_cost_cents numeric, match_score integer
+    )
+    WHERE kind IS NULL OR success IS NULL OR length(kind) > 100
+      OR NOT (kind ~ '^(resume|cover_letter|interview_prep|weekly_outcome_recs|company_enrichment|followup_[a-z_]+)$')
+      OR length(model) > 100 OR coalesce(prompt_tokens, 0) < 0 OR coalesce(completion_tokens, 0) < 0
+      OR coalesce(estimated_cost_cents, 0) < 0 OR (match_score IS NOT NULL AND match_score NOT BETWEEN 0 AND 100)
+  ) THEN RAISE EXCEPTION 'Invalid usage record'; END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_to_recordset(p_rows) AS r(job_id uuid)
+    LEFT JOIN public.job_listings j ON j.id = r.job_id AND j.user_id = p_user
+    WHERE r.job_id IS NOT NULL AND j.id IS NULL
+  ) THEN RAISE EXCEPTION 'Usage job not found'; END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_to_recordset(p_rows) AS r(resume_version_id uuid)
+    LEFT JOIN public.resume_versions rv ON rv.id = r.resume_version_id AND rv.user_id = p_user
+    WHERE r.resume_version_id IS NOT NULL AND rv.id IS NULL
+  ) THEN RAISE EXCEPTION 'Usage resume not found'; END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_to_recordset(p_rows) AS r(cover_letter_id uuid)
+    LEFT JOIN public.cover_letters cl ON cl.id = r.cover_letter_id AND cl.user_id = p_user
+    WHERE r.cover_letter_id IS NOT NULL AND cl.id IS NULL
+  ) THEN RAISE EXCEPTION 'Usage cover letter not found'; END IF;
+
+  INSERT INTO public.openai_usage(
+    user_id, job_id, kind, model, success, error, prompt_tokens, completion_tokens,
+    estimated_cost_cents, resume_version_id, cover_letter_id, match_score
+  )
+  SELECT p_user, r.job_id, r.kind, r.model, r.success, left(r.error, 500),
+    coalesce(r.prompt_tokens, 0), coalesce(r.completion_tokens, 0),
+    coalesce(r.estimated_cost_cents, 0), r.resume_version_id, r.cover_letter_id, r.match_score
+  FROM jsonb_to_recordset(p_rows) AS r(
+    job_id uuid, kind text, model text, success boolean, error text,
+    prompt_tokens integer, completion_tokens integer, estimated_cost_cents numeric,
+    resume_version_id uuid, cover_letter_id uuid, match_score integer
+  );
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END $$;
+REVOKE ALL ON FUNCTION public.retry_record_usage(uuid,jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_record_usage(uuid,jsonb) TO service_role;
+
+CREATE FUNCTION public.retry_reserve_usage(p_user uuid, p_job uuid DEFAULT NULL) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
   v_day date := (now() AT TIME ZONE 'UTC')::date;
   v_since timestamptz := date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC';
@@ -261,11 +437,9 @@ BEGIN
   IF p_job IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.job_listings WHERE id = p_job AND user_id = p_user) THEN
     RAISE EXCEPTION 'Job not found';
   END IF;
-  -- Serialize reservations across all Worker instances and interactive requests.
   PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || v_day::text, 0));
   SELECT count(*) INTO v_resumes FROM public.openai_usage WHERE user_id=p_user AND kind='resume' AND success AND created_at>=v_since;
   SELECT count(*) INTO v_covers FROM public.openai_usage WHERE user_id=p_user AND kind='cover_letter' AND success AND created_at>=v_since;
-  -- Completed successes are already in usage logs. Failures/unknowns consume reservations conservatively.
   SELECT count(*) INTO v_reserved FROM public.retry_usage_reservations WHERE user_id=p_user AND usage_day=v_day AND status <> 'succeeded';
   IF v_resumes + v_reserved >= 25 OR v_covers + v_reserved >= 25 THEN
     RAISE EXCEPTION 'DAILY_LIMIT: 25 resumes and 25 cover letters per user per UTC day';
@@ -273,52 +447,122 @@ BEGIN
   INSERT INTO public.retry_usage_reservations(user_id, job_id, usage_day) VALUES(p_user,p_job,v_day) RETURNING id INTO v_id;
   RETURN v_id;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_reserve_usage(uuid,uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.retry_reserve_usage(uuid,uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.retry_reserve_usage(uuid,uuid) TO authenticated,service_role;
 
-CREATE FUNCTION public.retry_finish_usage(p_user uuid, p_reservation uuid, p_result jsonb) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+-- Only the trusted server can certify provider success and turn a reservation into usage evidence.
+CREATE FUNCTION public.retry_finish_usage(p_user uuid, p_reservation uuid, p_result jsonb) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE r public.retry_usage_reservations; v_success boolean := coalesce((p_result->>'success')::boolean,false);
 BEGIN
+  IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
+  -- Serialize evidence insertion and reservation retirement with new reservations.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
   SELECT * INTO r FROM public.retry_usage_reservations WHERE id=p_reservation AND user_id=p_user FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Reservation not found'; END IF;
   IF r.status <> 'reserved' THEN RETURN true; END IF;
-  INSERT INTO public.openai_usage(user_id,job_id,kind,model,success,error,prompt_tokens,completion_tokens,estimated_cost_cents,resume_version_id,match_score)
-    VALUES(p_user,r.job_id,'resume',p_result->>'model',v_success,left(p_result->>'error',200),coalesce((p_result->>'prompt_tokens')::integer,0),coalesce((p_result->>'completion_tokens')::integer,0),coalesce((p_result->>'estimated_cost_cents')::numeric,0)/2,(p_result->>'resume_id')::uuid,(p_result->>'match_score')::integer);
-  INSERT INTO public.openai_usage(user_id,job_id,kind,model,success,error,prompt_tokens,completion_tokens,estimated_cost_cents,cover_letter_id,match_score)
-    VALUES(p_user,r.job_id,'cover_letter',p_result->>'model',v_success,left(p_result->>'error',200),0,0,coalesce((p_result->>'estimated_cost_cents')::numeric,0)/2,(p_result->>'cover_id')::uuid,(p_result->>'match_score')::integer);
-  UPDATE public.retry_usage_reservations SET status=CASE WHEN v_success THEN 'succeeded' ELSE 'failed' END, result=p_result, completed_at=now() WHERE id=r.id;
+  PERFORM public.retry_record_usage(p_user, jsonb_build_array(
+    jsonb_build_object(
+      'job_id',r.job_id,'kind','resume','model',p_result->>'model','success',v_success,
+      'error',left(p_result->>'error',200),'prompt_tokens',coalesce((p_result->>'prompt_tokens')::integer,0),
+      'completion_tokens',coalesce((p_result->>'completion_tokens')::integer,0),
+      'estimated_cost_cents',coalesce((p_result->>'estimated_cost_cents')::numeric,0)/2,
+      'resume_version_id',p_result->>'resume_id','match_score',p_result->>'match_score'
+    ),
+    jsonb_build_object(
+      'job_id',r.job_id,'kind','cover_letter','model',p_result->>'model','success',v_success,
+      'error',left(p_result->>'error',200),'prompt_tokens',0,'completion_tokens',0,
+      'estimated_cost_cents',coalesce((p_result->>'estimated_cost_cents')::numeric,0)/2,
+      'cover_letter_id',p_result->>'cover_id','match_score',p_result->>'match_score'
+    )
+  ));
+  UPDATE public.retry_usage_reservations SET status=CASE WHEN v_success THEN 'succeeded' ELSE 'failed' END,
+    result=p_result, completed_at=now() WHERE id=r.id;
   RETURN true;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_finish_usage(uuid,uuid,jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.retry_finish_usage(uuid,uuid,jsonb) TO authenticated,service_role;
+REVOKE ALL ON FUNCTION public.retry_finish_usage(uuid,uuid,jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_finish_usage(uuid,uuid,jsonb) TO service_role;
 
-CREATE FUNCTION public.retry_packet_lock(p_user uuid,p_job uuid,p_token uuid) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
-DECLARE v_count integer;
+-- Narrow queue creation/re-arm operation. It never resets attempts, history or leases.
+CREATE FUNCTION public.retry_enqueue(
+  p_user uuid, p_job uuid, p_reason text, p_status text DEFAULT 'queued',
+  p_kind text DEFAULT 'packet', p_max_attempts integer DEFAULT 5
+) RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE v_id uuid;
 BEGIN
   PERFORM public.retry_assert_user(p_user);
   IF NOT EXISTS(SELECT 1 FROM public.job_listings WHERE id=p_job AND user_id=p_user) THEN RAISE EXCEPTION 'Job not found'; END IF;
-  -- Expired locks are not stolen: a provider may still be running. Recovery requires review.
+  IF p_kind <> 'packet' OR p_status NOT IN ('queued','quota_limited') OR p_max_attempts NOT BETWEEN 1 AND 5
+    OR p_reason IS NULL OR length(trim(p_reason)) NOT BETWEEN 1 AND 500 THEN RAISE EXCEPTION 'Invalid retry request'; END IF;
+  INSERT INTO public.ai_retry_queue(
+    user_id,job_id,kind,status,retry_reason,next_retry_at,max_attempts,history
+  ) VALUES(
+    p_user,p_job,p_kind,p_status,trim(p_reason),now()+interval '15 minutes',p_max_attempts,
+    jsonb_build_array(jsonb_build_object('ts',now(),'event','enqueued','reason',trim(p_reason)))
+  )
+  ON CONFLICT (user_id,job_id,kind) DO UPDATE SET
+    status=EXCLUDED.status,retry_reason=EXCLUDED.retry_reason,
+    next_retry_at=EXCLUDED.next_retry_at,retry_status='rearmed'
+  WHERE ai_retry_queue.status NOT IN ('completed','retrying','paused','failed','removed')
+    AND ai_retry_queue.retry_attempts < ai_retry_queue.max_attempts
+    AND ai_retry_queue.lease_token IS NULL
+  RETURNING id INTO v_id;
+  IF v_id IS NULL THEN
+    SELECT id INTO v_id FROM public.ai_retry_queue WHERE user_id=p_user AND job_id=p_job AND kind=p_kind;
+  END IF;
+  RETURN v_id;
+END $$;
+REVOKE ALL ON FUNCTION public.retry_enqueue(uuid,uuid,text,text,text,integer) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.retry_enqueue(uuid,uuid,text,text,text,integer) TO authenticated,service_role;
+
+-- Owner removal is a tombstone, not deletion: recreation cannot reset attempts or history.
+CREATE FUNCTION public.retry_remove(p_user uuid,p_id uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE v_id uuid;
+BEGIN
+  PERFORM public.retry_assert_user(p_user);
+  UPDATE public.ai_retry_queue SET status='removed',retry_status='removed_by_owner',
+    history=history || jsonb_build_array(jsonb_build_object('ts',now(),'event','removed_by_owner'))
+  WHERE id=p_id AND user_id=p_user AND status <> 'retrying' AND lease_token IS NULL
+    AND status <> 'removed'
+  RETURNING id INTO v_id;
+  RETURN v_id IS NOT NULL;
+END $$;
+REVOKE ALL ON FUNCTION public.retry_remove(uuid,uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.retry_remove(uuid,uuid) TO authenticated,service_role;
+
+CREATE FUNCTION public.retry_packet_lock(p_user uuid,p_job uuid,p_token uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE v_count integer;
+BEGIN
+  IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
+  PERFORM public.retry_assert_user(p_user);
+  IF NOT EXISTS(SELECT 1 FROM public.job_listings WHERE id=p_job AND user_id=p_user) THEN RAISE EXCEPTION 'Job not found'; END IF;
   INSERT INTO public.retry_packet_leases(user_id,job_id,token,expires_at) VALUES(p_user,p_job,p_token,now()+interval '15 minutes') ON CONFLICT DO NOTHING;
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_count = 1;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_packet_lock(uuid,uuid,uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.retry_packet_lock(uuid,uuid,uuid) TO authenticated,service_role;
+REVOKE ALL ON FUNCTION public.retry_packet_lock(uuid,uuid,uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_packet_lock(uuid,uuid,uuid) TO service_role;
 
-CREATE FUNCTION public.retry_packet_unlock(p_user uuid,p_job uuid,p_token uuid) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+CREATE FUNCTION public.retry_packet_unlock(p_user uuid,p_job uuid,p_token uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
+  IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
   DELETE FROM public.retry_packet_leases WHERE user_id=p_user AND job_id=p_job AND token=p_token;
   RETURN FOUND;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_packet_unlock(uuid,uuid,uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.retry_packet_unlock(uuid,uuid,uuid) TO authenticated,service_role;
+REVOKE ALL ON FUNCTION public.retry_packet_unlock(uuid,uuid,uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_packet_unlock(uuid,uuid,uuid) TO service_role;
 
-CREATE FUNCTION public.retry_claim(p_user uuid DEFAULT NULL,p_id uuid DEFAULT NULL,p_limit integer DEFAULT 3,p_lease_seconds integer DEFAULT 900) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+CREATE FUNCTION public.retry_claim(p_user uuid DEFAULT NULL,p_id uuid DEFAULT NULL,p_limit integer DEFAULT 3,p_lease_seconds integer DEFAULT 900) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE v_rows jsonb;
 BEGIN
-  IF auth.role() <> 'service_role' OR p_user IS NOT NULL THEN PERFORM public.retry_assert_user(p_user); END IF;
+  IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
+  IF p_user IS NOT NULL THEN PERFORM public.retry_assert_user(p_user); END IF;
   IF p_limit < 1 OR p_limit > 3 OR p_lease_seconds <> 900 THEN RAISE EXCEPTION 'Invalid claim bounds'; END IF;
   WITH candidates AS (
     SELECT q.id FROM public.ai_retry_queue q JOIN public.retry_controls c ON c.user_id=q.user_id
@@ -337,12 +581,14 @@ BEGIN
   ) SELECT coalesce(jsonb_agg(to_jsonb(claimed)),'[]'::jsonb) INTO v_rows FROM claimed;
   RETURN v_rows;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_claim(uuid,uuid,integer,integer) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.retry_claim(uuid,uuid,integer,integer) TO authenticated,service_role;
+REVOKE ALL ON FUNCTION public.retry_claim(uuid,uuid,integer,integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_claim(uuid,uuid,integer,integer) TO service_role;
 
-CREATE FUNCTION public.retry_finish(p_user uuid,p_id uuid,p_token uuid,p_result jsonb) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+CREATE FUNCTION public.retry_finish(p_user uuid,p_id uuid,p_token uuid,p_result jsonb) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE r public.ai_retry_queue; v_success boolean:=coalesce((p_result->>'success')::boolean,false); v_status text;
 BEGIN
+  IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
   SELECT * INTO r FROM public.ai_retry_queue WHERE id=p_id AND user_id=p_user FOR UPDATE;
   IF NOT FOUND OR r.status<>'retrying' OR r.lease_token IS DISTINCT FROM p_token OR r.lease_expires_at<=now() THEN RETURN false; END IF;
@@ -367,14 +613,15 @@ BEGIN
   END IF;
   RETURN true;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_finish(uuid,uuid,uuid,jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.retry_finish(uuid,uuid,uuid,jsonb) TO authenticated,service_role;
+REVOKE ALL ON FUNCTION public.retry_finish(uuid,uuid,uuid,jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_finish(uuid,uuid,uuid,jsonb) TO service_role;
 
-CREATE FUNCTION public.retry_recover_leases(p_user uuid DEFAULT NULL) RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+CREATE FUNCTION public.retry_recover_leases(p_user uuid DEFAULT NULL) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE v_count integer;
 BEGIN
-  IF auth.role()<>'service_role' OR p_user IS NOT NULL THEN PERFORM public.retry_assert_user(p_user); END IF;
-  -- Never replay an abandoned/unknown inference automatically. Preserve packet locks for inspection.
+  IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
+  IF p_user IS NOT NULL THEN PERFORM public.retry_assert_user(p_user); END IF;
   WITH abandoned AS (
     UPDATE public.ai_retry_queue SET status='paused',retry_status='abandoned_lease',last_error='Unknown provider outcome: review required',
       lease_token=NULL,lease_expires_at=NULL,
@@ -385,18 +632,21 @@ BEGIN
   GET DIAGNOSTICS v_count=ROW_COUNT;
   RETURN v_count;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_recover_leases(uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.retry_recover_leases(uuid) TO authenticated,service_role;
+REVOKE ALL ON FUNCTION public.retry_recover_leases(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.retry_recover_leases(uuid) TO service_role;
 
-CREATE FUNCTION public.retry_resume(p_user uuid) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+CREATE FUNCTION public.retry_resume(p_user uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
   PERFORM public.retry_assert_user(p_user);
+  IF NOT EXISTS(SELECT 1 FROM public.retry_controls WHERE user_id=p_user AND enabled) THEN RETURN false; END IF;
   IF EXISTS(SELECT 1 FROM public.retry_packet_leases WHERE user_id=p_user) THEN RAISE EXCEPTION 'Inspect outstanding packet leases before resuming'; END IF;
   UPDATE public.retry_controls SET paused=false,pause_reason=NULL,updated_at=now() WHERE user_id=p_user AND enabled;
-  UPDATE public.ai_retry_queue SET status='queued',next_retry_at=now() WHERE user_id=p_user AND status IN('paused','quota_limited') AND retry_attempts<max_attempts;
+  UPDATE public.ai_retry_queue SET status='queued',next_retry_at=now()
+  WHERE user_id=p_user AND status IN('paused','quota_limited') AND retry_attempts<max_attempts AND lease_token IS NULL;
   RETURN FOUND;
 END $$;
-REVOKE ALL ON FUNCTION public.retry_resume(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.retry_resume(uuid) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.retry_resume(uuid) TO authenticated,service_role;
 ```
 
@@ -425,6 +675,9 @@ DROP FUNCTION public.retry_packet_unlock(uuid,uuid,uuid);
 DROP FUNCTION public.retry_packet_lock(uuid,uuid,uuid);
 DROP FUNCTION public.retry_finish_usage(uuid,uuid,jsonb);
 DROP FUNCTION public.retry_reserve_usage(uuid,uuid);
+DROP FUNCTION public.retry_remove(uuid,uuid);
+DROP FUNCTION public.retry_enqueue(uuid,uuid,text,text,text,integer);
+DROP FUNCTION public.retry_record_usage(uuid,jsonb);
 DROP FUNCTION public.retry_assert_user(uuid);
 ALTER TABLE public.ai_retry_queue
   DROP COLUMN lease_token,

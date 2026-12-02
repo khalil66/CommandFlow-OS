@@ -8,6 +8,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({
 }));
 
 import { recordOpenAIUsage } from "../src/lib/usage-log.server";
+import type { UsageLogEntry } from "../src/lib/usage-log.server";
 
 const userId = "00000000-0000-4000-8000-000000000315";
 const client = { from: fake.from } as unknown as SupabaseClient<Database>;
@@ -32,9 +33,7 @@ describe("trusted usage logging", () => {
   it("falls back only when the pre-migration RPC is absent", async () => {
     fake.rpc.mockResolvedValue({ data: null, error: { code: "PGRST202" } });
     await recordOpenAIUsage(client, userId, { kind: "resume", success: false });
-    expect(fake.insert).toHaveBeenCalledWith([
-      { kind: "resume", success: false, user_id: userId },
-    ]);
+    expect(fake.insert).toHaveBeenCalledWith([{ kind: "resume", success: false, user_id: userId }]);
   });
 
   it("fails closed on permission errors instead of bypassing protections", async () => {
@@ -51,7 +50,7 @@ describe("trusted usage logging", () => {
         kind: "resume",
         success: true,
         id: "00000000-0000-4000-8000-000000000001",
-      }),
+      } as unknown as UsageLogEntry),
     ).rejects.toThrow();
     expect(fake.rpc).not.toHaveBeenCalled();
     expect(fake.insert).not.toHaveBeenCalled();

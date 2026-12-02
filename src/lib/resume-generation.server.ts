@@ -112,12 +112,11 @@ export async function tailorResumeInternal(
       .maybeSingle();
     if (error || !job) throw new Error("Job not found");
   }
-  if (process.env["RETRY_REPAIR_ENABLED"] !== "true")
-    return legacyTailorResume(supabase, userId, data);
   const apiKey = process.env["OPENAI_API_KEY"];
   if (!apiKey) throw new Error("OPENAI_API_KEY is not configured");
 
   const reservationId = await reserveUsage(supabase, userId, data.job_id);
+  if (!reservationId) return legacyTailorResume(supabase, userId, data);
   const bucket = bucketForCategory(data.category, data.title);
   const proofPoints = ROLE_PROOF_POINTS[bucket];
   const portfolio =

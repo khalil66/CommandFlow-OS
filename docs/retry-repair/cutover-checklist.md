@@ -1,49 +1,61 @@
-# Step 315D — Production Cutover Checklist (NOT EXECUTED)
+# Step 315E — Controlled Production Cutover Checklist (NOT EXECUTED)
 
-Overall: **NO-GO** until every prerequisite below is signed off. Each box needs owner approval + evidence.
+**GO for staged review only; NO-GO for production.** Every production action below requires separate written approval. SQL and smoke calls are future instructions, not actions taken in Step 315E.
 
-## 0. Prerequisites (all required before step 1)
-- [ ] Production build verified (see §7 of review report): preview build OK + publish-time build log captured + post-publish smoke on endpoint.
-- [ ] Security fixes S1–S3 staged into the migration (usage/queue tables made non-writable by users).
-- [ ] Owner written approval for each numbered action.
-- [ ] Maintenance window agreed; no Smart Apply runs during window.
+## 0. Release prerequisites — before any production action
+- [x] S1/S2 authorization fixes staged and locally tested: table/column grants revoked, owner reads preserved, trusted certification, tombstoned removals; 54 targeted tests pass.
+- [ ] Reconcile missing Steps 314AV–314AW audits and review known dependency/lint debt. Focused lint passed; current broad lint timed out, not a clean result.
+- [ ] Obtain an **independent production-mode build in an authorized isolated CI/release environment**, actual exit code 0, source revision, artifact hash and build log. Workspace manual app builds are forbidden; preview build OK is not independent production evidence. Do not use publishing as the first build verification.
+- [ ] Inspect the artifact for server-only credential boundaries, the non-mutating 410 hook and both off-by-default flags; active cron triggers must be absent. Scheduled-event verification is a later activation gate.
+- [ ] On an isolated database with realistic schema, verify full authenticated generation/readback and hardened RPC compatibility, including flags-off atomic reservations and pre-migration absent-RPC fallback. Local tests use fakes and a simplified schema, not a published end-to-end run.
+- [ ] Verify required existing tables/columns: queue/usage, jobs, resumes, covers, applications, interview prep; unique queue `(user_id,job_id,kind)`; `auth.uid()`, `auth.role()`, `gen_random_uuid()`, standard PG functions and required service-role table grants. No new profiles/auth-table changes.
+- [ ] Confirm reviewed candidate SHA-256: `d9080f0534d16bd2fcf36842b2ddee091171218d392f6c91907de5cca2ebf99c` (371 lines). Review-only SQL is not additive-only: it also removes unsafe grants/policies.
+- [ ] Agree maintenance window, suppress interactive generation by an approved operational procedure, and obtain approval for each numbered step. Do not edit flags or schedules while planning.
 
-## 1. Backup (read-only)
-- [ ] Export: `COPY (SELECT * FROM ai_retry_queue ORDER BY id) TO STDOUT CSV HEADER` → `/mnt/documents/ai_retry_queue_pre_cutover_<ts>.csv`
-- [ ] Integrity fingerprint, saved alongside:
-  `SELECT count(*), sum(retry_attempts), md5(string_agg(id::text||retry_attempts||max_attempts||status||kind||job_id, ',' ORDER BY id)) AS core_hash, md5(string_agg(history::text, ',' ORDER BY id)) AS history_hash, max(updated_at) FROM ai_retry_queue;`
-- [ ] Expect: count=25, sum(attempts)=0.
-- [ ] Also export `openai_usage` for today (limit evidence).
+## 1. Private backup — prerequisite: §0 and approved read-only export
+- [ ] Collect a transactionally consistent snapshot (repeatable-read, read-only) of **all columns of all 25 queue rows**, their complete history, timestamps/attempt counts, and usage evidence. Keep exports in authorized private storage, never repository docs/public assets. No secret-bearing cron command export.
+- [ ] Within the same snapshot save row-by-row JSON, counts and fingerprints:
+  `SELECT count(*), sum(retry_attempts), md5(string_agg(to_jsonb(q)::text, ',' ORDER BY id)), md5(string_agg(history::text, ',' ORDER BY id)), max(updated_at) FROM public.ai_retry_queue q;`
+- [ ] Expect the historical baseline count 25 / attempts sum 0; any difference requires investigation, not a reset. Record snapshot UTC time and export checksum. Do not assume the legacy heartbeat was idle during export.
+- [ ] Include usage logs and, if present, reservations/controls/packet leases and generated-artifact references in private backups.
 
-## 2. Pause job 1 (database)  — prerequisite: §1 done
-- [ ] Find: `SELECT jobid, jobname, schedule, active FROM cron.job WHERE jobname='ai-retry-queue-heartbeat';` (expect jobid 1, active true)
-- [ ] Pause (reversible, preferred over unschedule): `SELECT cron.alter_job(1, active := false);` via the data-change tool (privileged role; app/psql role cannot touch `cron`).
-- [ ] Verify: `SELECT active FROM cron.job WHERE jobid=1;` → false
-- [ ] Do NOT re-enable as rollback.
+## 2. Pause job 1 and drain — prerequisite: §1, explicit schedule approval, privileged path
+- [ ] Re-identify job: `SELECT jobid, jobname, schedule, active FROM cron.job WHERE jobname='ai-retry-queue-heartbeat';` Historical result: jobid 1, */15, active true; stop if changed.
+- [ ] With an authorized privileged execution path that can manage cron: `SELECT cron.alter_job(1, active := false);` No permission workaround; if the tool cannot execute this operation, stop. Ordinary app roles and the sandbox read role do not have this access.
+- [ ] Verify `SELECT active FROM cron.job WHERE jobid=1;` returns false. **Never reactivate as rollback.**
+- [ ] Account for runs started before pause and pending HTTP callbacks; pausing a schedule does not cancel an in-flight invocation. Inspect only execution metadata, not credentials: `SELECT runid,start_time,end_time,status FROM cron.job_run_details WHERE jobid=1 ORDER BY start_time DESC LIMIT 20;`
+- [ ] After all prior invocations finish, record a fresh private stable snapshot and baseline UTC time. Prove 60 minutes with no queue writes before publishing; unexplained drift is a stop condition, never repaired by overwriting records.
 
-## 3. Publish app (retires endpoint)  — prerequisite: §2 verified
-- [ ] Publish current source; `/api/public/hooks/retry-queue` POST must return 410 with no writes.
-- [ ] Smoke: one POST without credentials → 410; re-run fingerprint → identical.
-- [ ] Confirm `RETRY_REPAIR_ENABLED` and `AUTONOMOUS_RETRY_ENABLED` unset/false in production.
-- [ ] Confirm active `wrangler.jsonc` has no `triggers.crons`.
+## 3. Publish hardened app — prerequisite: approved artifact, §2 clean for 60 minutes, separate publish approval
+- [ ] Release only reviewed source containing the 410 endpoint and trusted usage/queue compatibility; capture actual publish-time build outcome and artifact identity. Do not activate flags or add a cron trigger.
+- [ ] Confirm both `RETRY_REPAIR_ENABLED` and `AUTONOMOUS_RETRY_ENABLED` remain unset/false; active wrangler has no `triggers.crons`.
+- [ ] Approved smoke: one unauthenticated POST to `/api/public/hooks/retry-queue` returns 410; full queue snapshot unchanged. Do not invoke the old production endpoint before retirement.
+- [ ] Public page/auth smoke and owner-read monitoring work. Until migration, missing-RPC compatibility remains; do not run provider generation in the production maintenance window.
 
-## 4. Apply staged migration  — prerequisite: §3 verified, S1–S3 included
-- [ ] Apply `docs/retry-repair/review-migration.sql` (additive only).
-- [ ] Verify tables/columns/functions exist; `has_function_privilege('anon', ...)` false for all `retry_*`.
-- [ ] Fingerprint: core_hash and history_hash unchanged (new columns NULL/0).
+## 4. Apply exact staged migration — prerequisite: §3, dependency review, backup, separate migration approval
+- [ ] Apply canonical `docs/retry-repair/review-migration.sql` byte-for-byte using the migration tool, not ad-hoc SQL. Refresh generated types only after approved schema application.
+- [ ] Verify owner SELECT and no authenticated/anonymous write privileges at both layers:
+  `SELECT has_table_privilege('authenticated','public.openai_usage','SELECT'), has_table_privilege('authenticated','public.openai_usage','INSERT,UPDATE,DELETE'), has_any_column_privilege('authenticated','public.openai_usage','INSERT,UPDATE');` Expected true/false/false; repeat for ai_retry_queue and anonymous roles.
+- [ ] Verify 12 fixed-search-path SECURITY DEFINER RPCs; anon EXECUTE false for all; authenticated EXECUTE only reserve/enqueue/remove/resume; service-role EXECUTE true. No policy grants owner writes. Verify via catalog reads, never by attempting production mutations.
+- [ ] Compare every original queue field to stable snapshot, excluding only new columns (`lease_token`,`lease_expires_at`,`started_at`,`duration_ms`,`estimated_cost_cents`); new defaults NULL/0. Counts, attempts, history and timestamps must match exactly.
+- [ ] Keep new controls unseeded/default disabled, UI execution frozen, both flags off. Atomic limits now protect legitimate generation when the schema exists without authorizing queued retries.
 
-## 5. Post-cutover proof job 1 no longer writes (T+0, +15, +30, +60 min)
-- [ ] `SELECT max(start_time), status FROM cron.job_run_details WHERE jobid=1 AND start_time > '<pause_ts>';` → no rows
-- [ ] Fingerprint history_hash and max(updated_at) unchanged at each check.
-- [ ] `SELECT count(*) FROM ai_retry_queue WHERE updated_at > '<pause_ts>';` → 0
+## 5. Prove no heartbeat writes — prerequisite: §2 drain; before release at +0/+15/+30/+60, then through 24 hours
+- [ ] `SELECT runid,start_time,end_time,status FROM cron.job_run_details WHERE jobid=1 AND start_time > '<pause_UTC>' ORDER BY start_time;` Expected zero new runs. Check pre-pause in-flight runs separately.
+- [ ] At each interval compare full original-field snapshot/history/updated_at against **post-drain** baseline, not the pre-pause snapshot if a known in-flight run completed later.
+- [ ] `SELECT count(*) FROM public.ai_retry_queue WHERE updated_at > '<stable_baseline_UTC>';` Expected 0 while all queue writers are frozen.
+- [ ] Retired endpoint still returns 410, flags off, no native trigger. Any divergence: stop and preserve evidence; no reset/truncation/restoration without separate approval.
 
-## 6. Unschedule job 1 permanently — prerequisite: 24h clean §5
-- [ ] `SELECT cron.unschedule(1);` then verify absent from `cron.job`.
+## 6. Permanently unschedule job 1 — prerequisite: 24 hours clean, separate approval
+- [ ] Privileged action `SELECT cron.unschedule(1);` then `SELECT jobid FROM cron.job WHERE jobid=1;` returns no rows. Preserve only credential-free schedule/execution metadata privately.
+- [ ] Never re-create the heartbeat in rollback.
 
-## 7. Replacement scheduler — SEPARATE APPROVAL, out of scope
-- [ ] Remains disabled: flags off, no cron trigger, records unprocessed.
+## 7. Replacement scheduler — separate release and approval, NOT authorized here
+- [ ] Remains disabled after remediation: flags off, no active cron trigger, controls default off, existing records unprocessed.
+- [ ] Before proposing activation obtain isolated native scheduled-event dry run and binding consistency proof, ownership/quota/lease checks, approved cap/safety settings and explicit activation approval. Do not process the 25 records as a test.
 
-## Rollback (never re-enables heartbeat)
-- App: republish previous build only if it is the 410 version; otherwise keep current. Never restore the mutating endpoint.
-- DB: keep job 1 paused/unscheduled. Migration rollback = leave additive objects (unused); optional drop only with backup + destructive approval (see report).
-- Data: if fingerprint diverges, stop; compare with CSV backup; restoration requires separate approval.
+## Rollback — never restore the unsafe write paths
+- Keep job 1 paused/absent and both flags off. Retain hardened grants, owner-read policies and audit/RPC objects.
+- App rollback requires a reviewed 410-compatible artifact supporting hardened RPCs. Older direct-write artifacts are incompatible; fail closed instead of re-granting writes.
+- Optional schema withdrawal requires private backups, quiescence and explicit destructive approval; all 12 RPCs are covered in `rollback-plan.md`, and client write privileges are never restored. It is not an operational compatibility rollback.
+- If integrity diverges, stop and compare private snapshots; restoring any data requires its own approval, never an attempt/history reset.

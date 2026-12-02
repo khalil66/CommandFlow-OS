@@ -3,7 +3,7 @@
 
 -- Close direct client write paths. Owner SELECT access remains through RLS.
 DO $$
-DECLARE p RECORD;
+DECLARE p RECORD; t RECORD;
 BEGIN
   FOR p IN
     SELECT schemaname, tablename, policyname
@@ -11,6 +11,15 @@ BEGIN
     WHERE schemaname = 'public' AND tablename IN ('openai_usage', 'ai_retry_queue')
   LOOP
     EXECUTE format('DROP POLICY %I ON %I.%I', p.policyname, p.schemaname, p.tablename);
+  END LOOP;
+  -- Table REVOKE alone does not revoke pre-existing column-level grants.
+  FOR t IN
+    SELECT table_name,string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) AS columns
+    FROM information_schema.columns
+    WHERE table_schema='public' AND table_name IN ('openai_usage','ai_retry_queue')
+    GROUP BY table_name
+  LOOP
+    EXECUTE format('REVOKE ALL (%s) ON TABLE public.%I FROM PUBLIC, anon, authenticated',t.columns,t.table_name);
   END LOOP;
 END $$;
 REVOKE ALL ON TABLE public.openai_usage FROM PUBLIC, anon, authenticated;
@@ -90,6 +99,7 @@ DECLARE v_count integer;
 BEGIN
   IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
   IF jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) NOT BETWEEN 1 AND 2 THEN
     RAISE EXCEPTION 'Usage batch must contain one or two rows';
   END IF;
@@ -168,6 +178,8 @@ DECLARE r public.retry_usage_reservations; v_success boolean := coalesce((p_resu
 BEGIN
   IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
+  -- Serialize evidence insertion and reservation retirement with new reservations.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
   SELECT * INTO r FROM public.retry_usage_reservations WHERE id=p_reservation AND user_id=p_user FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Reservation not found'; END IF;
   IF r.status <> 'reserved' THEN RETURN true; END IF;
@@ -213,7 +225,7 @@ BEGIN
   ON CONFLICT (user_id,job_id,kind) DO UPDATE SET
     status=EXCLUDED.status,retry_reason=EXCLUDED.retry_reason,
     next_retry_at=EXCLUDED.next_retry_at,retry_status='rearmed'
-  WHERE ai_retry_queue.status NOT IN ('completed','retrying','paused','failed')
+  WHERE ai_retry_queue.status NOT IN ('completed','retrying','paused','failed','removed')
     AND ai_retry_queue.retry_attempts < ai_retry_queue.max_attempts
     AND ai_retry_queue.lease_token IS NULL
   RETURNING id INTO v_id;
@@ -225,14 +237,16 @@ END $$;
 REVOKE ALL ON FUNCTION public.retry_enqueue(uuid,uuid,text,text,text,integer) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.retry_enqueue(uuid,uuid,text,text,text,integer) TO authenticated,service_role;
 
--- Explicit owner removal remains available, but never for an active or leased row.
+-- Owner removal is a tombstone, not deletion: recreation cannot reset attempts or history.
 CREATE FUNCTION public.retry_remove(p_user uuid,p_id uuid) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE v_id uuid;
 BEGIN
   PERFORM public.retry_assert_user(p_user);
-  DELETE FROM public.ai_retry_queue
+  UPDATE public.ai_retry_queue SET status='removed',retry_status='removed_by_owner',
+    history=history || jsonb_build_array(jsonb_build_object('ts',now(),'event','removed_by_owner'))
   WHERE id=p_id AND user_id=p_user AND status <> 'retrying' AND lease_token IS NULL
+    AND status <> 'removed'
   RETURNING id INTO v_id;
   RETURN v_id IS NOT NULL;
 END $$;

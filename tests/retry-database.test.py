@@ -108,6 +108,20 @@ class RetryDatabaseTests(unittest.TestCase):
         self.assertEqual(value(sql(f"SELECT count(*) FROM openai_usage WHERE user_id='{user}';")),'2')
         self.assertEqual(float(value(sql(f"SELECT sum(estimated_cost_cents) FROM openai_usage WHERE user_id='{user}';"))),2)
 
+    def test_concurrent_finalization_cannot_open_extra_daily_slots(self):
+        user,job=owner()
+        reservations=[value(sql(f"SELECT retry_reserve_usage('{user}','{job}');")) for _ in range(25)]
+        payload=json.dumps({'success':True,'model':'fake'})
+        def request(i):
+            if i < 25:
+                sql(f"SET ROLE service_role; SELECT retry_finish_usage('{user}','{reservations[i]}','{payload}');")
+                return 0
+            return int(sql(f"SET ROLE authenticated; SELECT retry_reserve_usage('{user}','{job}');",user=user,role='authenticated',success=False).returncode==0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+            self.assertEqual(sum(pool.map(request,range(125))),0)
+        self.assertEqual(value(sql(f"SELECT count(*) FROM retry_usage_reservations WHERE user_id='{user}';")),'25')
+        self.assertEqual(value(sql(f"SELECT count(*) FROM openai_usage WHERE user_id='{user}' AND success;")),'50')
+
     def test_packet_single_flight_and_expired_lock_not_stolen(self):
         user,job=owner(); token=str(uuid.uuid4())
         self.assertEqual(value(sql(f"SELECT retry_packet_lock('{user}','{job}','{token}');")),'t')

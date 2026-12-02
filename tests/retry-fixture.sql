@@ -25,6 +25,8 @@ CREATE FUNCTION public.update_updated_at_column() RETURNS trigger LANGUAGE plpgs
 CREATE TRIGGER update_ai_retry_queue_updated_at BEFORE UPDATE ON public.ai_retry_queue FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
 GRANT ALL ON TABLE public.job_listings,public.resume_versions,public.cover_letters,public.applications,public.interview_prep TO service_role;
 GRANT ALL ON TABLE public.openai_usage,public.ai_retry_queue TO anon,authenticated,service_role;
+GRANT UPDATE(success),INSERT(user_id,kind,success) ON public.openai_usage TO authenticated;
+GRANT UPDATE(retry_attempts,history) ON public.ai_retry_queue TO authenticated;
 ALTER TABLE public.openai_usage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ai_retry_queue ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "own select openai_usage" ON public.openai_usage FOR SELECT TO PUBLIC USING(auth.uid()=user_id);
@@ -45,3 +47,5 @@ SELECT md5('315e-queue-'||g)::uuid,'00000000-0000-4000-8000-000000000315'::uuid,
   'preservation-fixture',jsonb_build_array(jsonb_build_object('event','preexisting')),
   '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'
 FROM generate_series(1,25) g;
+CREATE TABLE public.retry_preservation_snapshot AS
+SELECT id,to_jsonb(q) AS original FROM public.ai_retry_queue q;

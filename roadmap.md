@@ -1,5 +1,5 @@
 # Autonomous AI retry repair
-- [ ] Complete Step 315E staged authorization repair and disposable-database verification; do not deploy or modify production.
+- [x] Complete Step 315E staged authorization repair, 54 targeted tests, full local 25-row integrity verification, and updated report/cutover checklist; production untouched.
 - [x] Complete Step 315C read-only schedule and queue integrity investigation.
 - [x] Complete Step 315B independent verification and report unresolved blockers without activation.
 - [x] Extract shared resume and packet server helpers.
@@ -9,7 +9,7 @@
 - [x] Apply required package security update and check preview diagnostics.
 - [x] Provide exact file, migration, security, test, build, and blocker report.
 - [ ] Reconcile Steps 314AV–314AW audits (blocked: audit documents not supplied).
-- [ ] Resolve independently reproduced usage-evidence security weaknesses (blocked: follow-up repair approval; no fixes authorized in Step 315B).
+- [x] Resolve independently reproduced usage/queue authorization gaps in the staged candidate; production application remains separately blocked.
 - [ ] Reconcile active legacy production heartbeat and queue-history changes (blocked: explicit authorization; no schedule changes permitted).
 - [ ] Independently validate production bundle and native cron output (blocked: manual application builds prohibited in this workspace; no production artifact available).
 - [ ] Approve production migration and scheduler activation (blocked: explicit approval and production validation required).

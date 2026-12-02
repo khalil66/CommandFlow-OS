@@ -38,7 +38,7 @@ async function legacyEnqueueRetryRow(
   if (readError) throw new Error(readError.message);
   if (existing) {
     if (
-      ["completed", "retrying", "paused", "failed"].includes(existing.status) ||
+      ["completed", "retrying", "paused", "failed", "removed"].includes(existing.status) ||
       existing.retry_attempts >= existing.max_attempts
     )
       return existing.id;
@@ -124,6 +124,7 @@ export const listRetryQueue = createServerFn({ method: "GET" })
                history, created_at, updated_at`,
       )
       .eq("user_id", userId)
+      .neq("status", "removed")
       .order("next_retry_at", { ascending: true })
       .limit(200);
     if (error) throw new Error(error.message);
@@ -153,7 +154,8 @@ export const getRetryQueueMetrics = createServerFn({ method: "GET" })
           ? "status, next_retry_at, retry_attempts, max_attempts, duration_ms, estimated_cost_cents, lease_expires_at, retry_status"
           : "status, next_retry_at, retry_attempts, max_attempts",
       )
-      .eq("user_id", userId);
+      .eq("user_id", userId)
+      .neq("status", "removed");
     if (error) throw new Error(error.message);
     const rows = (data ?? []) as unknown as Array<{
       status: string;
@@ -225,20 +227,13 @@ export const removeQueueItem = createServerFn({ method: "POST" })
   .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
+    if (process.env["RETRY_REPAIR_ENABLED"] !== "true")
+      throw new Error("Awaiting activation approval");
     const { retryDb } = await import("./retry-database.server");
     const { data: removed, error } = await retryDb(supabase).rpc("retry_remove", {
       p_user: userId,
       p_id: data.id,
     });
-    if (error?.code === "PGRST202") {
-      const { error: fallbackError } = await supabase
-        .from("ai_retry_queue")
-        .delete()
-        .eq("id", data.id)
-        .eq("user_id", userId);
-      if (fallbackError) throw new Error(fallbackError.message);
-      return { ok: true };
-    }
     if (error) throw new Error(error.message);
     return { ok: removed };
   });
