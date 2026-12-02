@@ -1,4 +1,4 @@
-# Step 315E review-only rollback plan
+# Step 315F review-only rollback plan
 
 **Not executed. Do not apply without separate authorization. The candidate migration has NOT been applied, so no database rollback is needed now.**
 
@@ -8,6 +8,7 @@
 3. Export protected audit snapshots of queue rows, controls, usage reservations, packet locks, and usage logs using authorized private storage. Preserve history, counters, and generated artifacts; never put credentials or private exports in public files.
 4. Restore only an approved artifact containing the non-mutating 410 endpoint and hardened RPC logging/queue compatibility. Keep hardened grants, owner-read policies, RPCs and audit records. A legacy artifact requiring direct usage/queue writes is NOT compatible; fail closed rather than restoring unsafe privileges.
 5. Reconcile outstanding packet locks and unknown outcomes manually before any future resume. Do not delete usage reservations to reclaim quota. Do not automatically restore the old HTTP heartbeat: it was unsafe and is currently active in production.
+   All reserved/failed holds now count across dates. Retain owner-wide locking, READ COMMITTED guards and immutable finalization; no TTL, expiry/refund, evidence deletion or decrementing counter is a supported recovery action. A lost logging acknowledgement is not proof of failure.
 6. Read back queue fingerprints and attempts; verify signed-out protection and owner isolation. Record changes made by in-flight work separately.
 
 ## Optional schema withdrawal — only after backup, quiescence and explicit destructive-change approval
@@ -39,4 +40,4 @@ DROP TABLE public.retry_controls;
 COMMIT;
 ```
 
-This optional down script has not been executed or validated as a production rollback. Rollback of partial SQL application should be transaction-level, not guesswork; application tooling manages migration transactions. Active cron registration is a separate resource and is not changed by this SQL. Do not deactivate or restore production schedules without separate approval.
+Step 315F parsed and executed this optional down script only against the isolated PostgreSQL fixture, replacing COMMIT with ROLLBACK (exit 0); all 12 functions and all 25 original fixture rows remained afterward. It has not been executed or validated as a production rollback. Rollback of partial SQL application should be transaction-level, not guesswork; application tooling manages migration transactions. Active cron registration is a separate resource and is not changed by this SQL. Do not deactivate or restore production schedules without separate approval.

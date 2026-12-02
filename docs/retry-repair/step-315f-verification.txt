@@ -1,0 +1,211 @@
+STEP 315F — isolated verification only; no production actions
+Final candidate SHA256: 445bfe1aaf9fd67b47f992869d9d53a409919fdfd074803e603ced772e7f0a0d; 393 lines
+Final SQL verification completed 2026-12-02T04:54:16Z
+
+Commands (all psql connections explicitly local, never environment-derived production defaults):
+initdb -D /tmp/retry-315f/data-verified -U nobody --auth=trust (unprivileged UID/GID 1000)
+pg_ctl -D /tmp/retry-315f/data-verified -o "-k /tmp/retry-pg -p 55439 -h ''" -w start
+psql -h /tmp/retry-pg -p 55439 -U nobody -d postgres -X -v ON_ERROR_STOP=1 -f tests/retry-fixture.sql
+psql -h /tmp/retry-pg -p 55439 -U nobody -d postgres -X -v ON_ERROR_STOP=1 -1 -f docs/retry-repair/review-migration.sql
+PYTHONDONTWRITEBYTECODE=1 python3 tests/retry-{database,security,independent,concurrency}.test.py (four sequential calls)
+bunx vitest run --config vitest.retry.config.ts tests/retry-policy.test.ts tests/retry-processor.test.ts tests/usage-log.test.ts tests/resume-generation.test.ts
+bunx eslint src/lib/resume-generation.server.ts tests/resume-generation.test.ts
+Rollback SQL from rollback-plan.md, COMMIT replaced with ROLLBACK, explicit local psql connection
+Independent production build: NOT RUN; actual exit N/A (workspace prohibition).
+
+
+=== before-results.txt ===
+test_24_of_25_resume_limit_accepts_exactly_one_concurrently (__main__.AdversarialConcurrencyTests.test_24_of_25_resume_limit_accepts_exactly_one_concurrently) ... ok
+test_24_pending_plus_finalization_accepts_only_one (__main__.AdversarialConcurrencyTests.test_24_pending_plus_finalization_accepts_only_one) ... ok
+test_25_of_25_cover_limit_accepts_zero_concurrently (__main__.AdversarialConcurrencyTests.test_25_of_25_cover_limit_accepts_zero_concurrently) ... ok
+test_concurrent_duplicate_finalization_logs_once_no_double_refund (__main__.AdversarialConcurrencyTests.test_concurrent_duplicate_finalization_logs_once_no_double_refund) ... ok
+test_conflicting_finalization_cannot_rewrite_result (__main__.AdversarialConcurrencyTests.test_conflicting_finalization_cannot_rewrite_result) ... FAIL
+test_duplicate_failure_and_negative_cost_cannot_refund (__main__.AdversarialConcurrencyTests.test_duplicate_failure_and_negative_cost_cannot_refund) ... ok
+test_exhausted_reenqueue_cannot_increase_original_limit (__main__.AdversarialConcurrencyTests.test_exhausted_reenqueue_cannot_increase_original_limit) ... ok
+test_expired_queue_and_packet_leases_never_release_usage (__main__.AdversarialConcurrencyTests.test_expired_queue_and_packet_leases_never_release_usage) ... FAIL
+test_fifth_attempt_failure_remove_recreate_cannot_claim_sixth (__main__.AdversarialConcurrencyTests.test_fifth_attempt_failure_remove_recreate_cannot_claim_sixth) ... ok
+test_late_previous_day_finish_and_new_requests_keep_25_cap (__main__.AdversarialConcurrencyTests.test_late_previous_day_finish_and_new_requests_keep_25_cap) ... FAIL
+test_logging_failure_rolls_back_evidence_and_retains_full_capacity (__main__.AdversarialConcurrencyTests.test_logging_failure_rolls_back_evidence_and_retains_full_capacity) ... ok
+test_old_failed_unknown_outcomes_do_not_refund_capacity (__main__.AdversarialConcurrencyTests.test_old_failed_unknown_outcomes_do_not_refund_capacity) ... FAIL
+test_old_pending_reservations_still_count_today (__main__.AdversarialConcurrencyTests.test_old_pending_reservations_still_count_today) ... FAIL
+test_owner_quotas_are_independent_under_contention (__main__.AdversarialConcurrencyTests.test_owner_quotas_are_independent_under_contention) ... ok
+test_remove_claim_race_never_revokes_active_lease (__main__.AdversarialConcurrencyTests.test_remove_claim_race_never_revokes_active_lease) ... ok
+test_remove_reenqueue_race_keeps_identity_attempts_and_history (__main__.AdversarialConcurrencyTests.test_remove_reenqueue_race_keeps_identity_attempts_and_history) ... ok
+test_reservation_status_day_result_and_deletion_are_client_protected (__main__.AdversarialConcurrencyTests.test_reservation_status_day_result_and_deletion_are_client_protected) ... ok
+
+======================================================================
+FAIL: test_conflicting_finalization_cannot_rewrite_result (__main__.AdversarialConcurrencyTests.test_conflicting_finalization_cannot_rewrite_result)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/dev-server/tests/retry-concurrency.test.py", line 115, in test_conflicting_finalization_cannot_rewrite_result
+    self.assertNotEqual(finish(user, r, success=False).returncode, 0)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 == 0
+
+======================================================================
+FAIL: test_expired_queue_and_packet_leases_never_release_usage (__main__.AdversarialConcurrencyTests.test_expired_queue_and_packet_leases_never_release_usage)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/dev-server/tests/retry-concurrency.test.py", line 141, in test_expired_queue_and_packet_leases_never_release_usage
+    self.assertEqual(sum(parallel(lambda _: reserve_attempt(user, job))), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 25 != 0
+
+======================================================================
+FAIL: test_late_previous_day_finish_and_new_requests_keep_25_cap (__main__.AdversarialConcurrencyTests.test_late_previous_day_finish_and_new_requests_keep_25_cap)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/dev-server/tests/retry-concurrency.test.py", line 155, in test_late_previous_day_finish_and_new_requests_keep_25_cap
+    self.assertEqual(sum(parallel(operation)), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_old_failed_unknown_outcomes_do_not_refund_capacity (__main__.AdversarialConcurrencyTests.test_old_failed_unknown_outcomes_do_not_refund_capacity)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/dev-server/tests/retry-concurrency.test.py", line 131, in test_old_failed_unknown_outcomes_do_not_refund_capacity
+    self.assertEqual(sum(parallel(lambda _: reserve_attempt(user, job))), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 25 != 0
+
+======================================================================
+FAIL: test_old_pending_reservations_still_count_today (__main__.AdversarialConcurrencyTests.test_old_pending_reservations_still_count_today)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/dev-server/tests/retry-concurrency.test.py", line 123, in test_old_pending_reservations_still_count_today
+    self.assertEqual(sum(parallel(lambda _: reserve_attempt(user, job))), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 25 != 0
+
+----------------------------------------------------------------------
+Ran 17 tests in 16.108s
+
+FAILED (failures=5)
+
+=== database-results.txt ===
+test_abandoned_lease_is_paused_not_replayed (__main__.RetryDatabaseTests.test_abandoned_lease_is_paused_not_replayed) ... ok
+test_concurrent_claims_never_duplicate (__main__.RetryDatabaseTests.test_concurrent_claims_never_duplicate) ... ok
+test_concurrent_daily_limit_25_each (__main__.RetryDatabaseTests.test_concurrent_daily_limit_25_each) ... ok
+test_concurrent_finalization_cannot_open_extra_daily_slots (__main__.RetryDatabaseTests.test_concurrent_finalization_cannot_open_extra_daily_slots) ... ok
+test_due_only_max_attempts_and_pause (__main__.RetryDatabaseTests.test_due_only_max_attempts_and_pause) ... ok
+test_fencing_and_missing_interview_prep (__main__.RetryDatabaseTests.test_fencing_and_missing_interview_prep) ... ok
+test_foreign_owner_auth_and_rls (__main__.RetryDatabaseTests.test_foreign_owner_auth_and_rls) ... ok
+test_packet_single_flight_and_expired_lock_not_stolen (__main__.RetryDatabaseTests.test_packet_single_flight_and_expired_lock_not_stolen) ... ok
+test_prior_cover_usage_cannot_be_bypassed_by_service_role (__main__.RetryDatabaseTests.test_prior_cover_usage_cannot_be_bypassed_by_service_role) ... ok
+test_prior_resume_limit_25 (__main__.RetryDatabaseTests.test_prior_resume_limit_25) ... ok
+test_quota_pause_and_explicit_resume (__main__.RetryDatabaseTests.test_quota_pause_and_explicit_resume) ... ok
+test_resume_requires_enabled_controls (__main__.RetryDatabaseTests.test_resume_requires_enabled_controls) ... ok
+test_usage_finish_idempotent_logs_and_costs (__main__.RetryDatabaseTests.test_usage_finish_idempotent_logs_and_costs) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 4.436s
+
+OK
+
+=== security-results.txt ===
+test_all_twenty_five_preexisting_records_are_preserved (__main__.RetrySecurityTests.test_all_twenty_five_preexisting_records_are_preserved) ... ok
+test_authenticated_and_anonymous_cannot_execute_trusted_result_rpcs (__main__.RetrySecurityTests.test_authenticated_and_anonymous_cannot_execute_trusted_result_rpcs) ... ok
+test_authorized_enqueue_rearm_and_remove_preserve_counters (__main__.RetrySecurityTests.test_authorized_enqueue_rearm_and_remove_preserve_counters) ... ok
+test_cross_user_rpc_calls_are_denied (__main__.RetrySecurityTests.test_cross_user_rpc_calls_are_denied) ... ok
+test_legitimate_server_reservation_finish_and_queue_failure_path (__main__.RetrySecurityTests.test_legitimate_server_reservation_finish_and_queue_failure_path) ... ok
+test_missing_identity_and_anonymous_owner_rpcs_are_denied (__main__.RetrySecurityTests.test_missing_identity_and_anonymous_owner_rpcs_are_denied) ... ok
+test_queue_attempt_history_lease_insert_delete_tampering_is_denied (__main__.RetrySecurityTests.test_queue_attempt_history_lease_insert_delete_tampering_is_denied) ... ok
+test_rpc_catalog_and_table_privileges_are_least_privilege (__main__.RetrySecurityTests.test_rpc_catalog_and_table_privileges_are_least_privilege) ... ok
+test_trusted_usage_logging_and_owner_readback (__main__.RetrySecurityTests.test_trusted_usage_logging_and_owner_readback) ... ok
+test_usage_forge_edit_delete_and_cross_user_read_are_denied (__main__.RetrySecurityTests.test_usage_forge_edit_delete_and_cross_user_read_are_denied) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 2.426s
+
+OK
+
+=== independent-results.txt ===
+test_authenticated_cannot_certify_provider_success (__main__.IndependentVerification.test_authenticated_cannot_certify_provider_success) ... ok
+test_authenticated_cannot_update_controls (__main__.IndependentVerification.test_authenticated_cannot_update_controls) ... ok
+test_concurrent_reservations_mix_authenticated_and_service_role (__main__.IndependentVerification.test_concurrent_reservations_mix_authenticated_and_service_role) ... ok
+test_current_owner_cannot_erase_limit_evidence (__main__.IndependentVerification.test_current_owner_cannot_erase_limit_evidence) ... ok
+test_foreign_owner_cannot_claim_finish_or_unlock (__main__.IndependentVerification.test_foreign_owner_cannot_claim_finish_or_unlock) ... ok
+test_skip_locked_claim_does_not_wait_for_locked_row (__main__.IndependentVerification.test_skip_locked_claim_does_not_wait_for_locked_row) ... ok
+test_twenty_four_workers_claim_thirty_six_distinct_records (__main__.IndependentVerification.test_twenty_four_workers_claim_thirty_six_distinct_records) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 5.220s
+
+OK
+
+=== concurrency-results.txt ===
+test_24_of_25_resume_limit_accepts_exactly_one_concurrently (__main__.AdversarialConcurrencyTests.test_24_of_25_resume_limit_accepts_exactly_one_concurrently) ... ok
+test_24_pending_plus_finalization_accepts_only_one (__main__.AdversarialConcurrencyTests.test_24_pending_plus_finalization_accepts_only_one) ... ok
+test_25_of_25_cover_limit_accepts_zero_concurrently (__main__.AdversarialConcurrencyTests.test_25_of_25_cover_limit_accepts_zero_concurrently) ... ok
+test_concurrent_duplicate_finalization_logs_once_no_double_refund (__main__.AdversarialConcurrencyTests.test_concurrent_duplicate_finalization_logs_once_no_double_refund) ... ok
+test_conflicting_finalization_cannot_rewrite_result (__main__.AdversarialConcurrencyTests.test_conflicting_finalization_cannot_rewrite_result) ... ok
+test_duplicate_failure_and_negative_cost_cannot_refund (__main__.AdversarialConcurrencyTests.test_duplicate_failure_and_negative_cost_cannot_refund) ... ok
+test_exhausted_reenqueue_cannot_increase_original_limit (__main__.AdversarialConcurrencyTests.test_exhausted_reenqueue_cannot_increase_original_limit) ... ok
+test_expired_or_refunded_reservation_status_is_not_supported (__main__.AdversarialConcurrencyTests.test_expired_or_refunded_reservation_status_is_not_supported) ... ok
+test_expired_queue_and_packet_leases_never_release_usage (__main__.AdversarialConcurrencyTests.test_expired_queue_and_packet_leases_never_release_usage) ... ok
+test_fifth_attempt_failure_remove_recreate_cannot_claim_sixth (__main__.AdversarialConcurrencyTests.test_fifth_attempt_failure_remove_recreate_cannot_claim_sixth) ... ok
+test_late_previous_day_finish_and_new_requests_keep_25_cap (__main__.AdversarialConcurrencyTests.test_late_previous_day_finish_and_new_requests_keep_25_cap) ... ok
+test_logging_failure_rolls_back_evidence_and_retains_full_capacity (__main__.AdversarialConcurrencyTests.test_logging_failure_rolls_back_evidence_and_retains_full_capacity) ... ok
+test_malformed_finalization_never_releases_reservation (__main__.AdversarialConcurrencyTests.test_malformed_finalization_never_releases_reservation) ... ok
+test_old_failed_unknown_outcomes_do_not_refund_capacity (__main__.AdversarialConcurrencyTests.test_old_failed_unknown_outcomes_do_not_refund_capacity) ... ok
+test_old_pending_reservations_still_count_today (__main__.AdversarialConcurrencyTests.test_old_pending_reservations_still_count_today) ... ok
+test_owner_quotas_are_independent_under_contention (__main__.AdversarialConcurrencyTests.test_owner_quotas_are_independent_under_contention) ... ok
+test_remove_claim_race_never_revokes_active_lease (__main__.AdversarialConcurrencyTests.test_remove_claim_race_never_revokes_active_lease) ... ok
+test_remove_reenqueue_race_keeps_identity_attempts_and_history (__main__.AdversarialConcurrencyTests.test_remove_reenqueue_race_keeps_identity_attempts_and_history) ... ok
+test_reservation_status_day_result_and_deletion_are_client_protected (__main__.AdversarialConcurrencyTests.test_reservation_status_day_result_and_deletion_are_client_protected) ... ok
+test_reserve_append_and_old_day_finish_share_owner_wide_lock (__main__.AdversarialConcurrencyTests.test_reserve_append_and_old_day_finish_share_owner_wide_lock) ... ok
+test_stale_snapshot_isolation_fails_closed_for_all_usage_paths (__main__.AdversarialConcurrencyTests.test_stale_snapshot_isolation_fails_closed_for_all_usage_paths) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 17.138s
+
+OK
+
+=== vitest-results.txt ===
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90m/dev-server[39m
+
+ [32m✓[39m tests/retry-processor.test.ts [2m([22m[2m7 tests[22m[2m)[22m[32m 19[2mms[22m[39m
+ [32m✓[39m tests/resume-generation.test.ts [2m([22m[2m9 tests[22m[2m)[22m[32m 104[2mms[22m[39m
+ [32m✓[39m tests/usage-log.test.ts [2m([22m[2m4 tests[22m[2m)[22m[32m 20[2mms[22m[39m
+ [32m✓[39m tests/retry-policy.test.ts [2m([22m[2m6 tests[22m[2m)[22m[32m 14[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m4 passed[39m[22m[90m (4)[39m
+[2m      Tests [22m [1m[32m26 passed[39m[22m[90m (26)[39m
+[2m   Start at [22m 04:52:03
+[2m   Duration [22m 891ms[2m (transform 37%, import 32%, tests 26%, worker 5%)[22m
+
+
+=== focused-lint.txt ===
+
+=== integrity-results.txt ===
+PostgreSQL 17.12 on x86_64-pc-linux-gnu, compiled by clang version 21.1.8, 64-bit
+
+25|0|t|f705a0a1b51c48dea4989117c5a94555|f705a0a1b51c48dea4989117c5a94555
+12
+
+=== rollback-results.txt ===
+BEGIN
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+DROP FUNCTION
+ALTER TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+ROLLBACK
+
+ROLLBACK_EXIT=0
+
+Final exits: database=0 security=0 independent=0 concurrency=0 vitest=0 focused_lint=0 rollback=0
+Total: 77 tests, 77 passed, 0 final failures; baseline 17 tests, 5 failures.

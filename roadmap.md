@@ -1,4 +1,5 @@
 # Autonomous AI retry repair
+- [x] Complete Step 315F isolated queue-integrity and adversarial usage-concurrency verification: 77 tests pass, staged rollover/finalization fixes and release evidence updated; production untouched.
 - [x] Complete Step 315E staged authorization repair, 54 targeted tests, full local 25-row integrity verification, and updated report/cutover checklist; production untouched.
 - [x] Complete Step 315C read-only schedule and queue integrity investigation.
 - [x] Complete Step 315B independent verification and report unresolved blockers without activation.

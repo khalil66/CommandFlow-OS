@@ -4,5 +4,8 @@
 - Share database-enforced usage reservations and token-fenced queue leases across interactive and scheduled execution; fail closed when enforcement is unavailable.
 - Test retry SQL against a disposable local database and provider calls against fakes; never use production queue records in tests.
 - Route usage certification through service-role-only RPCs and use atomic reservations whenever the schema is present, even with retry execution disabled, to close client tampering and concurrent quota bypasses.
-- Serialize usage append and reservation completion with the same owner/day advisory lock as reservation creation so evidence transitions cannot expose extra quota slots.
+- Serialize usage append, reservation creation and completion with the same owner-wide advisory lock and real-time UTC accounting so late results and midnight transitions cannot expose extra quota slots.
 - Tombstone removed queue entries instead of deleting them so enqueue cannot recreate rows with reset attempts or lost history.
+- Retain all non-success usage holds across dates without expiry/refunds; an expired queue lease or logging failure cannot prove a provider stopped or consumed no capacity.
+- Accept only identical duplicate usage finalization and never recertify an ambiguous successful logging call as failure, preserving immutable evidence and consumed capacity.
+- Reject usage RPCs outside READ COMMITTED isolation so stale transaction snapshots cannot defeat advisory-lock quota counts.

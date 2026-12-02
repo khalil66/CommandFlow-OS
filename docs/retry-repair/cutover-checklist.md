@@ -1,15 +1,18 @@
-# Step 315E — Controlled Production Cutover Checklist (NOT EXECUTED)
+# Step 315F — Controlled Production Cutover Checklist (NOT EXECUTED)
 
-**GO for staged review only; NO-GO for production.** Every production action below requires separate written approval. SQL and smoke calls are future instructions, not actions taken in Step 315E.
+**GO for staged review only; NO-GO for production.** Every production action below requires separate written approval. SQL and smoke calls are future instructions, not actions taken in Step 315F.
 
 ## 0. Release prerequisites — before any production action
-- [x] S1/S2 authorization fixes staged and locally tested: table/column grants revoked, owner reads preserved, trusted certification, tombstoned removals; 54 targeted tests pass.
+- [x] S1/S2 and Step 315F concurrency repairs staged: table/column grants revoked, owner reads preserved, tombstones protect identity/attempts/history, owner-wide quota locks, cross-date holds, immutable finalization and failure atomicity; **77 targeted tests pass, 0 final failures** (51 isolated SQL + 26 fake-provider/policy/orchestration tests).
+- [x] Adversarial 24/25 and 25/25 tests, same-lock blocking proof, 64-request remove/recreate and duplicate finish races, expired lease/old reservation tests, authorization tests and all 25 original fixture-row equality checks pass. Production records were not read or processed.
+- [ ] Approve conservative unknown-outcome accounting: all reserved/failed holds persist across UTC dates without TTL or refunds. Crashed workers can permanently reduce available capacity; recovery requires provider-outcome evidence and separately reviewed reconciliation, never deletion/reset. No automatic recovery/refund mechanism is authorized or implemented.
+- [ ] Confirm the production request transaction isolation is READ COMMITTED. All three usage RPCs fail closed under REPEATABLE READ/SERIALIZABLE to prevent stale-snapshot counting.
 - [ ] Reconcile missing Steps 314AV–314AW audits and review known dependency/lint debt. Focused lint passed; current broad lint timed out, not a clean result.
 - [ ] Obtain an **independent production-mode build in an authorized isolated CI/release environment**, actual exit code 0, source revision, artifact hash and build log. Workspace manual app builds are forbidden; preview build OK is not independent production evidence. Do not use publishing as the first build verification.
 - [ ] Inspect the artifact for server-only credential boundaries, the non-mutating 410 hook and both off-by-default flags; active cron triggers must be absent. Scheduled-event verification is a later activation gate.
-- [ ] On an isolated database with realistic schema, verify full authenticated generation/readback and hardened RPC compatibility, including flags-off atomic reservations and pre-migration absent-RPC fallback. Local tests use fakes and a simplified schema, not a published end-to-end run.
+- [ ] On an isolated database with realistic schema, verify full authenticated generation/readback and hardened RPC compatibility, including flags-off atomic reservations. Local tests use fakes and a simplified schema, not a published end-to-end run. The absent-RPC fallback remains non-atomic and must not be used for production generation during cutover; permission failures never fall back.
 - [ ] Verify required existing tables/columns: queue/usage, jobs, resumes, covers, applications, interview prep; unique queue `(user_id,job_id,kind)`; `auth.uid()`, `auth.role()`, `gen_random_uuid()`, standard PG functions and required service-role table grants. No new profiles/auth-table changes.
-- [ ] Confirm reviewed candidate SHA-256: `d9080f0534d16bd2fcf36842b2ddee091171218d392f6c91907de5cca2ebf99c` (371 lines). Review-only SQL is not additive-only: it also removes unsafe grants/policies.
+- [ ] Confirm reviewed candidate SHA-256: `445bfe1aaf9fd67b47f992869d9d53a409919fdfd074803e603ced772e7f0a0d` (**393 lines**). Review-only SQL is not additive-only: it also removes unsafe grants/policies. Step 315F diff/evidence: `step-315f-migration.diff`, `step-315f-verification.txt`.
 - [ ] Agree maintenance window, suppress interactive generation by an approved operational procedure, and obtain approval for each numbered step. Do not edit flags or schedules while planning.
 
 ## 1. Private backup — prerequisite: §0 and approved read-only export
@@ -37,6 +40,7 @@
 - [ ] Verify owner SELECT and no authenticated/anonymous write privileges at both layers:
   `SELECT has_table_privilege('authenticated','public.openai_usage','SELECT'), has_table_privilege('authenticated','public.openai_usage','INSERT,UPDATE,DELETE'), has_any_column_privilege('authenticated','public.openai_usage','INSERT,UPDATE');` Expected true/false/false; repeat for ai_retry_queue and anonymous roles.
 - [ ] Verify 12 fixed-search-path SECURITY DEFINER RPCs; anon EXECUTE false for all; authenticated EXECUTE only reserve/enqueue/remove/resume; service-role EXECUTE true. No policy grants owner writes. Verify via catalog reads, never by attempting production mutations.
+- [ ] Read definitions of reserve/append/finalize: same `hashtextextended(p_user::text || ':usage',0)` transaction lock, READ COMMITTED guard, real-time UTC evidence, all non-success holds counted regardless of date, explicit boolean result and identical-only duplicate finish. Reservation status permits only reserved/succeeded/failed. No expiry/refund path or decrementing counter.
 - [ ] Compare every original queue field to stable snapshot, excluding only new columns (`lease_token`,`lease_expires_at`,`started_at`,`duration_ms`,`estimated_cost_cents`); new defaults NULL/0. Counts, attempts, history and timestamps must match exactly.
 - [ ] Keep new controls unseeded/default disabled, UI execution frozen, both flags off. Atomic limits now protect legitimate generation when the schema exists without authorizing queued retries.
 
@@ -59,3 +63,4 @@
 - App rollback requires a reviewed 410-compatible artifact supporting hardened RPCs. Older direct-write artifacts are incompatible; fail closed instead of re-granting writes.
 - Optional schema withdrawal requires private backups, quiescence and explicit destructive approval; all 12 RPCs are covered in `rollback-plan.md`, and client write privileges are never restored. It is not an operational compatibility rollback.
 - If integrity diverges, stop and compare private snapshots; restoring any data requires its own approval, never an attempt/history reset.
+- Retain owner-wide locking and cross-date holds in rollback-compatible artifacts; never reintroduce owner/day snapshot gaps or convert an ambiguous successful finalization into failure. Optional down-SQL was checked only inside a local transaction ending in ROLLBACK (exit 0).

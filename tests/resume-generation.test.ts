@@ -146,4 +146,24 @@ describe("resume authorization and cutover compatibility", () => {
       expect.objectContaining({ p_result: expect.objectContaining({ success: false }) }),
     );
   });
+  it("surfaces a success logging failure without recertifying consumed capacity as failure", async () => {
+    fake.adminRpc.mockResolvedValue({ data: null, error: { message: "Simulated log outage" } });
+    await expect(tailorResumeInternal(client, user, args)).rejects.toThrow(
+      "Generation usage could not be recorded",
+    );
+    expect(fake.provider).toHaveBeenCalledTimes(1);
+    expect(fake.adminRpc).toHaveBeenCalledTimes(1);
+    expect(fake.adminRpc).toHaveBeenCalledWith(
+      "retry_finish_usage",
+      expect.objectContaining({ p_result: expect.objectContaining({ success: true }) }),
+    );
+  });
+  it("does not recertify a success when the logging acknowledgement is lost", async () => {
+    fake.adminRpc.mockRejectedValue(new Error("Simulated lost acknowledgement"));
+    await expect(tailorResumeInternal(client, user, args)).rejects.toThrow(
+      "Simulated lost acknowledgement",
+    );
+    expect(fake.adminRpc).toHaveBeenCalledTimes(1);
+    expect(fake.provider).toHaveBeenCalledTimes(1);
+  });
 });

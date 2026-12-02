@@ -1,5 +1,5 @@
 -- REVIEW ONLY. Do not apply to the shared production backend before approval.
--- Step 315E: preserves existing rows; no INSERT/UPDATE/DELETE touches existing queue or usage data.
+-- Step 315F: preserves existing rows; no INSERT/UPDATE/DELETE touches existing queue or usage data.
 
 -- Close direct client write paths. Owner SELECT access remains through RLS.
 DO $$
@@ -52,7 +52,7 @@ CREATE TABLE public.retry_usage_reservations (
   user_id uuid NOT NULL,
   job_id uuid,
   usage_day date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')::date,
-  status text NOT NULL DEFAULT 'reserved',
+  status text NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved','succeeded','failed')),
   result jsonb,
   created_at timestamptz NOT NULL DEFAULT now(),
   completed_at timestamptz
@@ -99,7 +99,11 @@ DECLARE v_count integer;
 BEGIN
   IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
-  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Usage enforcement requires READ COMMITTED' USING ERRCODE = '25000';
+  END IF;
+  -- Owner-wide, not owner/day: late results and midnight transitions serialize too.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage', 0));
   IF jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) NOT BETWEEN 1 AND 2 THEN
     RAISE EXCEPTION 'Usage batch must contain one or two rows';
   END IF;
@@ -131,11 +135,11 @@ BEGIN
 
   INSERT INTO public.openai_usage(
     user_id, job_id, kind, model, success, error, prompt_tokens, completion_tokens,
-    estimated_cost_cents, resume_version_id, cover_letter_id, match_score
+    estimated_cost_cents, resume_version_id, cover_letter_id, match_score, created_at
   )
   SELECT p_user, r.job_id, r.kind, r.model, r.success, left(r.error, 500),
     coalesce(r.prompt_tokens, 0), coalesce(r.completion_tokens, 0),
-    coalesce(r.estimated_cost_cents, 0), r.resume_version_id, r.cover_letter_id, r.match_score
+    coalesce(r.estimated_cost_cents, 0), r.resume_version_id, r.cover_letter_id, r.match_score, clock_timestamp()
   FROM jsonb_to_recordset(p_rows) AS r(
     job_id uuid, kind text, model text, success boolean, error text,
     prompt_tokens integer, completion_tokens integer, estimated_cost_cents numeric,
@@ -150,22 +154,30 @@ GRANT EXECUTE ON FUNCTION public.retry_record_usage(uuid,jsonb) TO service_role;
 CREATE FUNCTION public.retry_reserve_usage(p_user uuid, p_job uuid DEFAULT NULL) RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
-  v_day date := (now() AT TIME ZONE 'UTC')::date;
-  v_since timestamptz := date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC';
+  v_day date;
+  v_since timestamptz;
   v_resumes integer; v_covers integer; v_reserved integer; v_id uuid;
 BEGIN
   PERFORM public.retry_assert_user(p_user);
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Usage enforcement requires READ COMMITTED' USING ERRCODE = '25000';
+  END IF;
   IF p_job IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.job_listings WHERE id = p_job AND user_id = p_user) THEN
     RAISE EXCEPTION 'Job not found';
   END IF;
-  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || v_day::text, 0));
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage', 0));
+  -- Read the real UTC day after waiting for the lock, not transaction start time.
+  v_day := (clock_timestamp() AT TIME ZONE 'UTC')::date;
+  v_since := v_day::timestamp AT TIME ZONE 'UTC';
   SELECT count(*) INTO v_resumes FROM public.openai_usage WHERE user_id=p_user AND kind='resume' AND success AND created_at>=v_since;
   SELECT count(*) INTO v_covers FROM public.openai_usage WHERE user_id=p_user AND kind='cover_letter' AND success AND created_at>=v_since;
-  SELECT count(*) INTO v_reserved FROM public.retry_usage_reservations WHERE user_id=p_user AND usage_day=v_day AND status <> 'succeeded';
+  -- No TTL/refund: old pending and failed/unknown provider outcomes retain capacity.
+  -- Queue/packet lease expiry never proves an AI request stopped running.
+  SELECT count(*) INTO v_reserved FROM public.retry_usage_reservations WHERE user_id=p_user AND status <> 'succeeded';
   IF v_resumes + v_reserved >= 25 OR v_covers + v_reserved >= 25 THEN
     RAISE EXCEPTION 'DAILY_LIMIT: 25 resumes and 25 cover letters per user per UTC day';
   END IF;
-  INSERT INTO public.retry_usage_reservations(user_id, job_id, usage_day) VALUES(p_user,p_job,v_day) RETURNING id INTO v_id;
+  INSERT INTO public.retry_usage_reservations(user_id, job_id, usage_day, created_at) VALUES(p_user,p_job,v_day,clock_timestamp()) RETURNING id INTO v_id;
   RETURN v_id;
 END $$;
 REVOKE ALL ON FUNCTION public.retry_reserve_usage(uuid,uuid) FROM PUBLIC, anon;
@@ -178,11 +190,21 @@ DECLARE r public.retry_usage_reservations; v_success boolean := coalesce((p_resu
 BEGIN
   IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
-  -- Serialize evidence insertion and reservation retirement with new reservations.
-  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Usage enforcement requires READ COMMITTED' USING ERRCODE = '25000';
+  END IF;
+  IF p_result IS NULL OR jsonb_typeof(p_result) <> 'object'
+    OR jsonb_typeof(p_result->'success') IS DISTINCT FROM 'boolean' THEN
+    RAISE EXCEPTION 'Explicit boolean provider result required';
+  END IF;
+  -- Same owner-wide lock as append/reserve, including previous-day requests.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage', 0));
   SELECT * INTO r FROM public.retry_usage_reservations WHERE id=p_reservation AND user_id=p_user FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Reservation not found'; END IF;
-  IF r.status <> 'reserved' THEN RETURN true; END IF;
+  IF r.status <> 'reserved' THEN
+    IF r.result IS DISTINCT FROM p_result THEN RAISE EXCEPTION 'Conflicting reservation finalization'; END IF;
+    RETURN true;
+  END IF;
   PERFORM public.retry_record_usage(p_user, jsonb_build_array(
     jsonb_build_object(
       'job_id',r.job_id,'kind','resume','model',p_result->>'model','success',v_success,
@@ -199,7 +221,7 @@ BEGIN
     )
   ));
   UPDATE public.retry_usage_reservations SET status=CASE WHEN v_success THEN 'succeeded' ELSE 'failed' END,
-    result=p_result, completed_at=now() WHERE id=r.id;
+    result=p_result, completed_at=clock_timestamp() WHERE id=r.id;
   RETURN true;
 END $$;
 REVOKE ALL ON FUNCTION public.retry_finish_usage(uuid,uuid,jsonb) FROM PUBLIC, anon, authenticated;

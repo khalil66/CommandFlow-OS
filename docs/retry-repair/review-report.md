@@ -1,3 +1,99 @@
+# Step 315F — Final queue integrity and AI usage concurrency verification
+
+Verified **2026-12-02T04:54:16Z**. **77 targeted tests PASS; 0 final failures. GO for staged review only; NO-GO for production or automation activation.** This section supersedes earlier readiness/concurrency claims. Production was neither queried nor modified in Step 315F.
+
+## Baseline findings and exact staged repairs
+
+The new adversarial suite first ran against the unchanged Step 315E SQL on a fresh disposable cluster: **17 tests, 12 passed, 5 failed, exit 1**. All four queue tests passed; existing tombstone/uniqueness behavior needed no queue SQL changes. The failures were:
+
+1. Conflicting finalization returned success instead of rejecting the changed payload; it did not overwrite the original evidence, but acknowledged an incompatible result.
+2. Old pending reservations stopped counting after UTC rollover: 25 extra requests were admitted.
+3. Old failed/unknown reservations also stopped counting: 25 extra requests were admitted.
+4. Expired queue/packet leases plus old reservations admitted 25 extra requests; lease expiry is not proof the provider stopped.
+5. A previous-day pending request racing late finalization at 24/25 admitted one extra reservation.
+
+Canonical SQL now has **393 lines**, SHA-256 **`445bfe1aaf9fd67b47f992869d9d53a409919fdfd074803e603ced772e7f0a0d`**. Exact patch from Step 315E is `step-315f-migration.diff`:
+
+- `retry_reserve_usage`, `retry_record_usage` and `retry_finish_usage` use the **same owner-wide advisory transaction lock**, `hashtextextended(p_user::text || ':usage',0)`, instead of owner/date locks. The real UTC day is calculated after lock acquisition; usage evidence and completion timestamps use `clock_timestamp()`, avoiding transaction-start backdating.
+- All three usage operations require **READ COMMITTED** and reject stale-snapshot isolation modes. This is a fail-closed compatibility requirement, not an attempt to change production transaction settings.
+- Every `reserved` or `failed` reservation counts toward both daily limits **across all dates**. Successful usage evidence counts on its logging UTC day; successful reservations are not also counted. No timer expires a reservation, no lease recovery releases usage, and no refund/decrement/delete operation exists. The formula is `today's successful kind rows + all non-success holds < 25` before reserving.
+- Reservation status CHECK allows only `reserved`, `succeeded`, `failed`; result certification requires an explicit boolean success. Identical duplicate finalization returns true without new logs; a conflicting payload raises an error without changing evidence. Negative token/cost inputs roll back the whole transaction.
+- Result append and reservation transition remain in one transaction: second-row logging failure rolls back both rows and leaves the reservation held. A missing acknowledgement may leave either a committed success or a pending hold, never released capacity.
+- `tailorResumeInternal` no longer attempts a second, false certification after a successful-result logging call fails or loses its acknowledgement. It surfaces the error; existing provider failure handling conservatively consumes its hold.
+- No new RPC, schedule, cron configuration, production migration, queue column, queue reset or feature was added. Existing 12 RPC signatures and queue uniqueness remain unchanged; authorization hardening from Step 315E is retained.
+
+## Queue integrity results
+
+- Owner removal is a tombstone: original ID, `(user_id,job_id,kind)` uniqueness, retry attempts, original max attempts and prior history survive; one removal event is appended only once. **64 competing removal/re-enqueue requests** retain exactly one original row and do not revive it.
+- Exhausted re-enqueue with a higher requested maximum returns the original ID but leaves the **entire row unchanged**. It cannot claim another attempt.
+- A real local fifth claim followed by failure, removal and recreation cannot claim a sixth attempt; attempts remain 5 and all three audit events remain.
+- Removal racing claiming produces only removed/unleased/0 attempts or retrying/leased/1 attempt; it cannot revoke an active lease. No history reset.
+- The existing **24-worker/36-row** claim test still claims all 36 exactly once. SKIP LOCKED, paused controls, attempt caps, expired tokens, missing artifacts and service-role guards all pass.
+
+## Exact final test results
+
+| Suite | Tests | Failures | Exit |
+|---|---:|---:|---:|
+| `tests/retry-database.test.py` | 13 | 0 | 0 |
+| `tests/retry-security.test.py` | 10 | 0 | 0 |
+| `tests/retry-independent.test.py` | 7 | 0 | 0 |
+| `tests/retry-concurrency.test.py` | 21 | 0 | 0 |
+| `tests/retry-policy.test.ts` | 6 | 0 | 0 |
+| `tests/retry-processor.test.ts` | 7 | 0 | 0 |
+| `tests/usage-log.test.ts` | 4 | 0 | 0 |
+| `tests/resume-generation.test.ts` | 9 | 0 | 0 |
+| **Total** | **77** | **0** | **all 0** |
+
+Final SQL suites ran sequentially against the **exact final candidate on a newly initialized PostgreSQL 17.12 cluster**, Unix socket `/tmp/retry-pg`, port 55439, **no TCP listener**; synthetic identities/artifacts only. SQL applied with `psql -1 -v ON_ERROR_STOP=1`, locally only. Database tests total 51. Vitest uses the isolated standalone config with max 2 workers and fake providers; 26 tests pass. No real provider/ATS calls. Final output and exact commands: `step-315f-verification.txt`.
+
+- At **24/25** prior resume successes, 64 concurrent authenticated requests admit **exactly 1**. At **25/25** covers, 64 admit **0**; existing tests independently prove the full resume cap.
+- At **24 pending**, 24 concurrent finalizations plus 64 new requests admit exactly 1; total reservations 25. Existing 25 pending finalizations plus 100 requests admit 0 extra; 25 reservations/50 successful usage rows remain.
+- 64 identical success finalizations create exactly two rows and total cost 2 cents, leaving exactly 24 slots; 64 identical failure finalizations do not refund a slot. No mutable counters or negative balances exist.
+- Old pending/failed holds, expired leases and late previous-day results retain capacity. With 24 successes plus one previous-day pending request, concurrent late finish/new requests admit 0 extra and end at 25 successful resume rows.
+- A deliberately held owner-wide advisory lock blocks **reserve, append and previous-day finish simultaneously**; all wait on the same database lock before continuing.
+- Logging failure after the first attempted row inserts no evidence, retains pending status and admits 0 new requests at capacity; after the local failure trigger is removed, finalization succeeds without opening capacity.
+- Anonymous/missing identity, cross-owner reads/RPCs, direct writes to usage/queue/reservations, forged finalization, lease tampering and attempts/history/deletion attacks are denied. Owner reads work. Service-role-only operations retain fixed search paths and grants.
+- Unsupported refunded/expired/cancelled reservation statuses, malformed results and stale-snapshot transaction modes are rejected. They cannot release held capacity.
+
+## Full 25-row fixture preservation and production boundary
+
+After every SQL suite and the optional down-SQL check, **all 25 synthetic pre-migration rows have identical original fields**, including every history entry, timestamp, ID and attempts. Count **25**, attempts sum **0**, full JSON equality **true**; before/after legacy-field MD5 both **`f705a0a1b51c48dea4989117c5a94555`**. Five additive queue columns retain NULL/0 defaults. This is fixture evidence, **not a snapshot or certification of the actual 25 production records**.
+
+No production database tool/query, export, schedule pause/change, migration application, deployment, retry processing, provider request, attempt/history reset or automation activation occurred. The independent legacy job 1 was last observed active; its current state and production drift were not rechecked here. Existing automation may still write independently. Replacement flags/configuration were not changed.
+
+## File-by-file Step 315F scope
+
+| File | Change |
+|---|---|
+| `docs/retry-repair/review-migration.sql` | Owner-wide locking, READ COMMITTED guards, real UTC evidence, cross-date holds, status/result validation, immutable duplicate finish. No queue behavior changes. |
+| `src/lib/resume-generation.server.ts` | Do not recertify ambiguous successful logging as failure. |
+| `tests/retry-concurrency.test.py` | 21 new adversarial SQL/concurrency/authorization tests kept in the project. |
+| `tests/resume-generation.test.ts` | Two added logging-outage/lost-acknowledgement tests; 9 generation tests total. |
+| `AGENTS.md` | Replaces owner/day lock rule; records persistent holds, immutable finalization and isolation precondition. |
+| `roadmap.md` | Step 315F completed; existing external release blockers remain open. |
+| `review-report.md`, `cutover-checklist.md`, `rollback-plan.md` | Exact findings/counts, SQL, safe recovery constraints and unchanged production approval gates. |
+| `step-315f-migration.diff`, `step-315f-verification.txt` | Complete migration patch and durable raw result evidence. |
+
+No intentional dependency, lockfile, managed auth/types, active wrangler, route/UI or production setting edits. Focused ESLint on both changed TS files: **exit 0, zero findings**. Python syntax compilation passed. Full-project lint was not rerun; Step 315E broad lint timed out and historical lint/dependency debt is not newly certified. Automatic preview latest observed **2026-12-02T04:52:25Z build OK**; independent production build **NOT RUN, exit N/A**, prohibited in this workspace. No Worker bundle/native-event evidence is available.
+
+## Remaining risks and GO/NO-GO
+
+| Severity / prerequisite | Status |
+|---|---|
+| High: production usage/queue client writes | Locally closed in candidate only; remain unresolved in production until approved cutover. |
+| High: legacy mutating heartbeat | Last observed active; requires separately approved backup, pause/drain, retired 410 release and observation. Never reactivate in rollback. |
+| Availability: unknown-outcome holds | Safety is fail-closed, but failed/unknown holds can persist indefinitely and exhaust capacity. No expiry/refund/reconciliation feature exists. Provider-outcome evidence and separate review/approval are required before freeing capacity. |
+| High compatibility: missing-RPC fallback | Existing flags-off/absent-schema path remains non-atomic before migration. Generation must be suppressed during approved maintenance; staged safety is not a global production quota guarantee. |
+| Release/compatibility | Approved independent production artifact with actual exit 0, credential-boundary/410/off-flag inspection, realistic schema/READ COMMITTED and full authenticated isolated generation/readback still required. Local schema/auth and provider fakes are not that end-to-end certification. |
+| Audit | Missing Steps 314AV–314AW audits, dependency reconciliation and existing full-project lint debt remain external gates. |
+| Replacement scheduler | Must remain disabled until separately approved isolated native-event verification and activation. Source-only off configuration does not prove external production schedules are inactive. |
+
+**GO:** staged review and isolated verification only. **NO-GO:** every production action and retry/scheduler activation. Exact deployment order and per-action prerequisites remain in `cutover-checklist.md`; no action is authorized by this report. Rollback retains hardened grants/RPCs, owner-wide accounting and all holds, uses only a 410-compatible artifact, and never reactivates the unsafe heartbeat. Optional down-SQL parsed/executed locally inside a transaction ending in ROLLBACK, **exit 0**; 12 RPCs and the 25 fixture rows remain. No production rollback certification.
+
+---
+
+## Historical Step 315E evidence (superseded by Step 315F above)
+
 # Step 315E — Staged authorization repair: final local verification
 
 Verified **2026-12-02T04:42:36Z**. **GO for staged local review; NO-GO for every production action or retry activation.** This section supersedes security/readiness claims in the historical Step 315B–315D sections below. The resumed work completes the previously unrun 315E tests and documentation; it does not execute a cutover.
@@ -272,13 +368,13 @@ Source also mixes scheduled `env` flags with `process.env` in the processor/leas
 
 New candidate tables each follow CREATE TABLE → explicit authenticated/service_role GRANT → ENABLE RLS → owner SELECT policy. New SECURITY DEFINER RPCs set fixed search_path and revoke PUBLIC EXECUTE; authorization checks are present. These positive properties do not negate blockers 1–3. Public /demo and /case-study auth whitelist is unchanged. No application submission code was added or executed.
 
-## Complete current review-only migration — Step 315E (UNAPPLIED)
+## Complete current review-only migration — Step 315F (UNAPPLIED)
 
-The original Step 315B SQL is superseded. Current canonical `docs/retry-repair/review-migration.sql`: **371 lines**, SHA-256 `d9080f0534d16bd2fcf36842b2ddee091171218d392f6c91907de5cca2ebf99c`. Complete pre-315E-to-current change is in `step-315e-migration.diff`; no production application is authorized.
+Step 315B/315E SQL is superseded by this exact candidate: **393 lines**, SHA-256 `445bfe1aaf9fd67b47f992869d9d53a409919fdfd074803e603ced772e7f0a0d`. Canonical file: `docs/retry-repair/review-migration.sql`; Step 315E-to-F patch: `step-315f-migration.diff`. Never placed in an automatically applied path; no production application is authorized.
 
 ```sql
 -- REVIEW ONLY. Do not apply to the shared production backend before approval.
--- Step 315E: preserves existing rows; no INSERT/UPDATE/DELETE touches existing queue or usage data.
+-- Step 315F: preserves existing rows; no INSERT/UPDATE/DELETE touches existing queue or usage data.
 
 -- Close direct client write paths. Owner SELECT access remains through RLS.
 DO $$
@@ -331,7 +427,7 @@ CREATE TABLE public.retry_usage_reservations (
   user_id uuid NOT NULL,
   job_id uuid,
   usage_day date NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')::date,
-  status text NOT NULL DEFAULT 'reserved',
+  status text NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved','succeeded','failed')),
   result jsonb,
   created_at timestamptz NOT NULL DEFAULT now(),
   completed_at timestamptz
@@ -378,7 +474,11 @@ DECLARE v_count integer;
 BEGIN
   IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
-  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Usage enforcement requires READ COMMITTED' USING ERRCODE = '25000';
+  END IF;
+  -- Owner-wide, not owner/day: late results and midnight transitions serialize too.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage', 0));
   IF jsonb_typeof(p_rows) <> 'array' OR jsonb_array_length(p_rows) NOT BETWEEN 1 AND 2 THEN
     RAISE EXCEPTION 'Usage batch must contain one or two rows';
   END IF;
@@ -410,11 +510,11 @@ BEGIN
 
   INSERT INTO public.openai_usage(
     user_id, job_id, kind, model, success, error, prompt_tokens, completion_tokens,
-    estimated_cost_cents, resume_version_id, cover_letter_id, match_score
+    estimated_cost_cents, resume_version_id, cover_letter_id, match_score, created_at
   )
   SELECT p_user, r.job_id, r.kind, r.model, r.success, left(r.error, 500),
     coalesce(r.prompt_tokens, 0), coalesce(r.completion_tokens, 0),
-    coalesce(r.estimated_cost_cents, 0), r.resume_version_id, r.cover_letter_id, r.match_score
+    coalesce(r.estimated_cost_cents, 0), r.resume_version_id, r.cover_letter_id, r.match_score, clock_timestamp()
   FROM jsonb_to_recordset(p_rows) AS r(
     job_id uuid, kind text, model text, success boolean, error text,
     prompt_tokens integer, completion_tokens integer, estimated_cost_cents numeric,
@@ -429,22 +529,30 @@ GRANT EXECUTE ON FUNCTION public.retry_record_usage(uuid,jsonb) TO service_role;
 CREATE FUNCTION public.retry_reserve_usage(p_user uuid, p_job uuid DEFAULT NULL) RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
-  v_day date := (now() AT TIME ZONE 'UTC')::date;
-  v_since timestamptz := date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC';
+  v_day date;
+  v_since timestamptz;
   v_resumes integer; v_covers integer; v_reserved integer; v_id uuid;
 BEGIN
   PERFORM public.retry_assert_user(p_user);
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Usage enforcement requires READ COMMITTED' USING ERRCODE = '25000';
+  END IF;
   IF p_job IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.job_listings WHERE id = p_job AND user_id = p_user) THEN
     RAISE EXCEPTION 'Job not found';
   END IF;
-  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || v_day::text, 0));
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage', 0));
+  -- Read the real UTC day after waiting for the lock, not transaction start time.
+  v_day := (clock_timestamp() AT TIME ZONE 'UTC')::date;
+  v_since := v_day::timestamp AT TIME ZONE 'UTC';
   SELECT count(*) INTO v_resumes FROM public.openai_usage WHERE user_id=p_user AND kind='resume' AND success AND created_at>=v_since;
   SELECT count(*) INTO v_covers FROM public.openai_usage WHERE user_id=p_user AND kind='cover_letter' AND success AND created_at>=v_since;
-  SELECT count(*) INTO v_reserved FROM public.retry_usage_reservations WHERE user_id=p_user AND usage_day=v_day AND status <> 'succeeded';
+  -- No TTL/refund: old pending and failed/unknown provider outcomes retain capacity.
+  -- Queue/packet lease expiry never proves an AI request stopped running.
+  SELECT count(*) INTO v_reserved FROM public.retry_usage_reservations WHERE user_id=p_user AND status <> 'succeeded';
   IF v_resumes + v_reserved >= 25 OR v_covers + v_reserved >= 25 THEN
     RAISE EXCEPTION 'DAILY_LIMIT: 25 resumes and 25 cover letters per user per UTC day';
   END IF;
-  INSERT INTO public.retry_usage_reservations(user_id, job_id, usage_day) VALUES(p_user,p_job,v_day) RETURNING id INTO v_id;
+  INSERT INTO public.retry_usage_reservations(user_id, job_id, usage_day, created_at) VALUES(p_user,p_job,v_day,clock_timestamp()) RETURNING id INTO v_id;
   RETURN v_id;
 END $$;
 REVOKE ALL ON FUNCTION public.retry_reserve_usage(uuid,uuid) FROM PUBLIC, anon;
@@ -457,11 +565,21 @@ DECLARE r public.retry_usage_reservations; v_success boolean := coalesce((p_resu
 BEGIN
   IF auth.role() <> 'service_role' THEN RAISE EXCEPTION 'Trusted server role required' USING ERRCODE = '42501'; END IF;
   PERFORM public.retry_assert_user(p_user);
-  -- Serialize evidence insertion and reservation retirement with new reservations.
-  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage:' || ((now() AT TIME ZONE 'UTC')::date)::text, 0));
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Usage enforcement requires READ COMMITTED' USING ERRCODE = '25000';
+  END IF;
+  IF p_result IS NULL OR jsonb_typeof(p_result) <> 'object'
+    OR jsonb_typeof(p_result->'success') IS DISTINCT FROM 'boolean' THEN
+    RAISE EXCEPTION 'Explicit boolean provider result required';
+  END IF;
+  -- Same owner-wide lock as append/reserve, including previous-day requests.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':usage', 0));
   SELECT * INTO r FROM public.retry_usage_reservations WHERE id=p_reservation AND user_id=p_user FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Reservation not found'; END IF;
-  IF r.status <> 'reserved' THEN RETURN true; END IF;
+  IF r.status <> 'reserved' THEN
+    IF r.result IS DISTINCT FROM p_result THEN RAISE EXCEPTION 'Conflicting reservation finalization'; END IF;
+    RETURN true;
+  END IF;
   PERFORM public.retry_record_usage(p_user, jsonb_build_array(
     jsonb_build_object(
       'job_id',r.job_id,'kind','resume','model',p_result->>'model','success',v_success,
@@ -478,7 +596,7 @@ BEGIN
     )
   ));
   UPDATE public.retry_usage_reservations SET status=CASE WHEN v_success THEN 'succeeded' ELSE 'failed' END,
-    result=p_result, completed_at=now() WHERE id=r.id;
+    result=p_result, completed_at=clock_timestamp() WHERE id=r.id;
   RETURN true;
 END $$;
 REVOKE ALL ON FUNCTION public.retry_finish_usage(uuid,uuid,jsonb) FROM PUBLIC, anon, authenticated;

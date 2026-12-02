@@ -153,6 +153,7 @@ Return JSON with:
   let completionTokens = 0;
   let resume_id: string | null = null;
   let cover_id: string | null = null;
+  let finalizationAttempted = false;
   try {
     const resp = await openAIFetch(
       "https://api.openai.com/v1/chat/completions",
@@ -226,6 +227,8 @@ Return JSON with:
       cover_id = c.id;
     }
 
+    // A failed/ambiguous success-log response must never be recertified as failure.
+    finalizationAttempted = true;
     await finishUsage(userId, reservationId, {
       success: true,
       model,
@@ -238,16 +241,18 @@ Return JSON with:
     });
     return { ...out, resume_id, cover_id };
   } catch (error) {
-    await finishUsage(userId, reservationId, {
-      success: false,
-      model,
-      prompt_tokens: promptTokens,
-      completion_tokens: completionTokens,
-      estimated_cost_cents: costCents,
-      resume_id,
-      cover_id,
-      error: error instanceof Error ? error.message.slice(0, 200) : "Generation failed",
-    });
+    if (!finalizationAttempted) {
+      await finishUsage(userId, reservationId, {
+        success: false,
+        model,
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        estimated_cost_cents: costCents,
+        resume_id,
+        cover_id,
+        error: error instanceof Error ? error.message.slice(0, 200) : "Generation failed",
+      });
+    }
     throw error;
   }
 }
